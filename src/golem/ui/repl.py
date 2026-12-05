@@ -153,6 +153,7 @@ class Repl:
                     self.console.print(Text.assemble((f"{cmd:<14}", "bold"), (desc, "dim")))
             case "/clear":
                 self.conversation = Conversation()
+                self.agent.tools.reset()  # e.g. which files the model has read
                 self.last_tools = []
                 self.console.print(Text("New conversation.", style="dim"))
             case "/model":

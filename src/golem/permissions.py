@@ -70,6 +70,7 @@ class Verdict:
     decision: Decision
     reason: str
     subject: str | None = None
+    preview: str | None = None  # what the call would do, for the person deciding
 
 
 class Approval(Enum):

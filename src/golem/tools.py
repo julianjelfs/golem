@@ -53,6 +53,9 @@ class Tool:
     # What permission rule patterns match against, e.g. the path or the command.
     # Tools without one can only be matched by bare tool-name rules.
     subject: Callable[[dict[str, Any]], str] | None = None
+    # What the call would do, for the permission prompt (e.g. a diff). Raising
+    # means the call would fail, so the user isn't asked about it.
+    preview: Callable[[dict[str, Any]], str | None] | None = None
 
     @classmethod
     def from_function(
@@ -62,6 +65,7 @@ class Tool:
         *,
         mutating: bool = False,
         subject: Callable[[dict[str, Any]], str] | None = None,
+        preview: Callable[[dict[str, Any]], str | None] | None = None,
     ) -> Tool:
         hints = get_type_hints(fn)
         properties: dict[str, Any] = {}
@@ -79,7 +83,7 @@ class Tool:
             "additionalProperties": False,
         }
         description = inspect.getdoc(fn) or ""
-        return cls(ToolSpec(name or fn.__name__, description, schema), fn, mutating, subject)
+        return cls(ToolSpec(name or fn.__name__, description, schema), fn, mutating, subject, preview)
 
     def validate(self, args: dict[str, Any]) -> str | None:
         """Return an error message for the model, or None if the arguments are fine."""
@@ -98,9 +102,18 @@ class Tool:
         return None
 
 
+@dataclass(frozen=True)
+class ToolOutput:
+    """Return this from a tool to show the user something other than what the model sees."""
+
+    content: str
+    display: str | None = None
+
+
 class ToolRegistry:
     def __init__(self, timeout: float = 60.0, max_output_chars: int = 20_000):
         self._tools: dict[str, Tool] = {}
+        self._reset_hooks: list[Callable[[], None]] = []
         self.timeout = timeout
         self.max_output_chars = max_output_chars
 
@@ -124,6 +137,14 @@ class ToolRegistry:
         if tool.spec.name in self._tools:
             raise ValueError(f"Duplicate tool name: {tool.spec.name}")
         self._tools[tool.spec.name] = tool
+
+    def on_reset(self, hook: Callable[[], None]) -> None:
+        """Register state to clear when a new conversation starts (e.g. which files were read)."""
+        self._reset_hooks.append(hook)
+
+    def reset(self) -> None:
+        for hook in self._reset_hooks:
+            hook()
 
     def get(self, name: str) -> Tool | None:
         return self._tools.get(name)
@@ -153,11 +174,14 @@ class ToolRegistry:
         except Exception as e:  # noqa: BLE001 - the model should see every failure
             return err(f"{type(e).__name__}: {e}")
 
+        display = None
+        if isinstance(output, ToolOutput):
+            output, display = output.content, output.display
         text = output if isinstance(output, str) else repr(output)
         if len(text) > self.max_output_chars:
             dropped = len(text) - self.max_output_chars
             text = text[: self.max_output_chars] + f"\n[truncated {dropped} characters]"
-        return ToolResult(call.id, text)
+        return ToolResult(call.id, text, display=display)
 
     async def execute_all(self, calls: list[ToolCall]) -> list[ToolResult]:
         return list(await asyncio.gather(*(self.execute(c) for c in calls)))

@@ -63,7 +63,7 @@ def block_to_wire(block: Any) -> dict[str, Any] | None:
     raise TypeError(f"Unknown block: {block!r}")
 
 
-def request_to_wire(req: Request) -> dict[str, Any]:
+def request_to_wire(req: Request, eager_input_streaming: bool = False) -> dict[str, Any]:
     body: dict[str, Any] = {
         "model": req.model,
         "max_tokens": req.max_tokens,
@@ -80,6 +80,7 @@ def request_to_wire(req: Request) -> dict[str, Any]:
     if req.tools:
         body["tools"] = [
             {"name": t.name, "description": t.description, "input_schema": t.input_schema}
+            | ({"eager_input_streaming": True} if eager_input_streaming else {})
             for t in req.tools
         ]
     return body
@@ -203,13 +204,18 @@ class AnthropicProvider:
         base_url: str = "https://api.anthropic.com",
         client: httpx.AsyncClient | None = None,
         timeout: float = 600.0,
+        eager_input_streaming: bool = True,
     ):
+        # Stream tool inputs as they're generated rather than buffering them
+        # server-side; matters when the input is a whole file for write_file.
+        # The API stops validating them, which our tool layer already does.
+        self._eager = eager_input_streaming
         self._api_key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
         self._base_url = base_url.rstrip("/")
         self._client = client or httpx.AsyncClient(timeout=timeout)
 
     async def stream(self, request: Request) -> AsyncIterator[StreamEvent]:
-        body = request_to_wire(request) | {"stream": True}
+        body = request_to_wire(request, self._eager) | {"stream": True}
         headers = {
             "x-api-key": self._api_key,
             "anthropic-version": API_VERSION,

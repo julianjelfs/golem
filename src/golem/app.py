@@ -13,7 +13,11 @@ from golem.providers import AnthropicProvider, OpenAIProvider, RetryingProvider,
 from golem.providers.base import Provider
 from golem.tools import ToolRegistry
 
-SYSTEM_PROMPT = "You are a helpful assistant with read-only access to the user's files."
+# A placeholder until #9 writes a proper one.
+SYSTEM_PROMPT = (
+    "You are a coding assistant working in the user's project. You can search, read and "
+    "edit its files. Read a file before editing it, and keep edits minimal."
+)
 
 
 def build_provider(config: Config) -> Provider:
