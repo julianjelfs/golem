@@ -19,6 +19,10 @@ src/golem/
   providers/          anthropic.py, openai.py (raw httpx, streamed), sse.py, scripted.py (tests)
   tools.py            registry: type hints -> JSON Schema, validation, timeouts, truncation
   agent.py            the loop, as a stream of events any UI can consume
+  config.py           layered settings with provenance
+  credentials.py      API keys: environment, then OS keyring
+  redact.py           secret redaction for logs and errors
+  app.py              builds an agent from config
   builtin_tools.py    list_dir, read_file (sandboxed to cwd)
   __main__.py         `golem "prompt"` CLI
 ```
@@ -26,12 +30,38 @@ src/golem/
 ## Running
 
 ```sh
-uv sync
+uv sync                                  # add --extra keyring for OS keyring support
 uv run pytest
-export ANTHROPIC_API_KEY=...        # or OPENAI_API_KEY
+export ANTHROPIC_API_KEY=...             # or OPENAI_API_KEY, or `golem auth set anthropic`
 uv run golem "What's in this directory?"
-uv run golem --provider openai --model <model> "..."
+uv run golem config                      # effective settings and where each came from
 ```
+
+## Configuration
+
+Settings come from, lowest precedence first: defaults, `~/.config/golem/config.toml`,
+`.golem/config.toml` in the project (or any parent directory), `GOLEM_*` environment
+variables, then flags. For example:
+
+```toml
+provider = "anthropic"
+model = "claude-opus-5-5"
+max_turns = 25
+
+[tools]
+timeout = 60
+
+[retry]
+max_attempts = 6
+
+[providers.anthropic]
+base_url = "https://api.anthropic.com"   # user config only, never project config
+```
+
+The environment variable for a nested key uses double underscores: `GOLEM_TOOLS__TIMEOUT=30`.
+
+API keys never go in config files. Project config arrives with whatever repo you cloned,
+so it isn't allowed to change where requests (and your key) are sent.
 
 ## Roadmap
 

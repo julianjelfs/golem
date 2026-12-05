@@ -1,43 +1,41 @@
-"""golem "prompt" [--provider anthropic|openai] [--model ...]"""
+"""Command line.
+
+    golem "prompt" [--provider ...] [--model ...] [--max-tokens N]
+    golem config                      show effective config and where each value came from
+    golem auth set|clear <provider>   store or remove an API key in the OS keyring
+"""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import json
 import sys
 from pathlib import Path
 
-from golem.agent import Agent, RunDone, ToolFinished, ToolStarted
-from golem.builtin_tools import register_builtins
+from golem.agent import RunDone, ToolFinished, ToolStarted
+from golem.app import build_agent
+from golem.config import ConfigError, load_config
+from golem.credentials import ENV_VARS, CredentialError, delete_api_key, find_api_key, store_api_key
 from golem.messages import Retrying, StreamReset, TextDelta, ToolCallStart
-from golem.providers import AnthropicProvider, OpenAIProvider, RetryingProvider
-from golem.tools import ToolRegistry
-
-# No OpenAI default: pick a current model yourself with --model.
-DEFAULT_MODELS = {"anthropic": "claude-opus-5-5"}
+from golem.providers import ProviderError
+from golem.redact import configure_logging, redact
 
 DIM, RED, RESET = "\033[2m", "\033[31m", "\033[0m"
+SUBCOMMANDS = ("config", "auth")
 
 
 def _err(text: str) -> None:
-    print(text, file=sys.stderr, flush=True)
+    print(redact(text), file=sys.stderr, flush=True)
 
 
 async def _run(args: argparse.Namespace) -> None:
-    model = args.model or DEFAULT_MODELS.get(args.provider)
-    if not model:
-        sys.exit(f"--model is required for {args.provider}")
-    inner = AnthropicProvider() if args.provider == "anthropic" else OpenAIProvider()
-    provider = RetryingProvider(inner)
-    tools = ToolRegistry()
-    register_builtins(tools, Path.cwd())
-    agent = Agent(
-        provider=provider,
-        model=model,
-        tools=tools,
-        system="You are a helpful assistant with read-only access to the user's files.",
+    config = load_config(
+        Path.cwd(),
+        flags={"provider": args.provider, "model": args.model, "max_tokens": args.max_tokens},
     )
+    agent = build_agent(config, Path.cwd())
 
     at_line_start = True
     async for event in agent.stream(args.prompt):
@@ -73,13 +71,57 @@ async def _run(args: argparse.Namespace) -> None:
                 )
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(prog="golem")
+def _config_command(argv: list[str]) -> None:
+    argparse.ArgumentParser(prog="golem config", description="Show effective configuration").parse_args(argv)
+    config = load_config(Path.cwd())
+    print(config.describe())
+    print()
+    for provider in ENV_VARS:
+        found = find_api_key(provider)
+        print(f"{provider} API key: {'set, from ' + found.source if found else 'not found'}")
+
+
+def _auth_command(argv: list[str]) -> None:
+    parser = argparse.ArgumentParser(prog="golem auth", description="Manage API keys in the OS keyring")
+    parser.add_argument("action", choices=["set", "clear"])
+    parser.add_argument("provider", choices=sorted(ENV_VARS))
+    args = parser.parse_args(argv)
+    if args.action == "set":
+        value = getpass.getpass(f"{args.provider} API key (input hidden): ").strip()
+        if not value:
+            sys.exit("No key entered; nothing stored.")
+        store_api_key(args.provider, value)
+        print(f"Stored. Note {ENV_VARS[args.provider]}, if set, takes precedence.")
+    else:
+        delete_api_key(args.provider)
+        print("Removed.")
+
+
+def _prompt_command(argv: list[str]) -> None:
+    parser = argparse.ArgumentParser(prog="golem", epilog="Also: golem config, golem auth")
     parser.add_argument("prompt")
-    parser.add_argument("--provider", choices=["anthropic", "openai"], default="anthropic")
+    parser.add_argument("--provider", choices=["anthropic", "openai"])
     parser.add_argument("--model")
+    parser.add_argument("--max-tokens", type=int)
+    asyncio.run(_run(parser.parse_args(argv)))
+
+
+def main() -> None:
+    configure_logging()
+    argv = sys.argv[1:]
     try:
-        asyncio.run(_run(parser.parse_args()))
+        # A bare word that names a subcommand is the subcommand. To send the
+        # prompt "config" to the model, quote something around it.
+        if argv and argv[0] in SUBCOMMANDS:
+            {"config": _config_command, "auth": _auth_command}[argv[0]](argv[1:])
+        else:
+            _prompt_command(argv)
+    except (ConfigError, CredentialError) as e:
+        _err(f"golem: {e}")
+        sys.exit(2)
+    except ProviderError as e:
+        _err(f"golem: {e}")
+        sys.exit(1)
     except KeyboardInterrupt:
         _err("\ninterrupted")
         sys.exit(130)
