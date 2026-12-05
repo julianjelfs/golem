@@ -28,6 +28,7 @@ src/golem/
   ui/                 terminal REPL, streaming markdown renderer, approval prompt
   builtin_tools.py    list_dir, glob, grep, read_file, edit_file, write_file (sandboxed)
   editing.py          exact-string edits, diffs, line-ending handling
+  context.py          system prompt: prompts/system.md + GOLEM.md files + environment
   shell.py            the shell tool, and splitting commands for permission rules
   fs.py               sandbox, ignore-aware file listing, glob matching
   __main__.py         `golem "prompt"` CLI
@@ -90,6 +91,17 @@ user config, project config and `GOLEM_PERMISSIONS__*` (a JSON array) are combin
 project config can add `deny` and `ask` rules but not `allow`. When asked, you can
 approve once, for that exact call for the session, or for the tool for the session.
 `--yolo` skips the asking; deny rules still apply. `/permissions` shows what's in force.
+
+### Instructions
+
+golem's own system prompt is in `src/golem/prompts/system.md`. To it are added, in order:
+`~/.config/golem/GOLEM.md` (your preferences everywhere), then any `GOLEM.md` or
+`AGENTS.md` from the repository root down to the current directory (so a monorepo can
+have both top-level and per-service rules), then a snapshot of the environment:
+directory, platform, date, git branch, status and recent commits. The prompt is fixed for
+the session, so the provider's prompt cache keeps working; the snapshot says it's a
+snapshot. `/context` in a session, or `golem context` outside one, shows exactly what
+the model gets.
 
 ### Shell
 

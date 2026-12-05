@@ -22,6 +22,7 @@ from rich.rule import Rule
 from rich.text import Text
 
 from golem.agent import Agent
+from golem.context import SystemPrompt, describe_context
 from golem.conversation import Conversation
 from golem.messages import MessageStop, ToolCall, ToolResult, Usage
 from golem.providers import ProviderError
@@ -38,6 +39,7 @@ COMMANDS = {
     "/tools": "show the full output of the last turn's tool calls",
     "/usage": "token totals for this session",
     "/permissions": "show permission rules, including this session's approvals",
+    "/context": "show the system prompt and which instruction files went into it",
 }
 
 
@@ -69,7 +71,9 @@ class Repl:
         console: Console,
         prompter: Prompter | None = None,
         approval_prompter: Prompter | None = None,
+        prompt: SystemPrompt | None = None,
     ):
+        self.prompt = prompt
         self.agent = agent
         self.console = console
         self.prompter = prompter or make_prompt_session()
@@ -183,6 +187,8 @@ class Repl:
                 )
             case "/permissions":
                 self.console.print(Text(self.agent.permissions.describe(), style="dim"))
+            case "/context":
+                self.console.print(Text(describe_context(self.agent.system or "", self.prompt)))
             case _:
                 self.console.print(Text(f"Unknown command {name}; /help lists them.", style="yellow"))
         return True

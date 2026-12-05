@@ -7,18 +7,13 @@ from pathlib import Path
 from golem.agent import Agent
 from golem.builtin_tools import register_builtins
 from golem.config import Config
+from golem.context import SystemPrompt, build_system_prompt
 from golem.credentials import require_api_key
 from golem.permissions import PermissionPolicy
 from golem.providers import AnthropicProvider, OpenAIProvider, RetryingProvider, RetryPolicy
 from golem.providers.base import Provider
 from golem.tools import ToolRegistry
 
-# A placeholder until #9 writes a proper one.
-SYSTEM_PROMPT = (
-    "You are a coding assistant working in the user's project. You can search, read and "
-    "edit its files, and run shell commands such as tests and git. Read a file before "
-    "editing it, and keep edits minimal."
-)
 
 
 def build_provider(config: Config) -> Provider:
@@ -46,7 +41,7 @@ def build_policy(config: Config, yolo: bool = False) -> PermissionPolicy:
     )
 
 
-def build_agent(config: Config, root: Path, yolo: bool = False) -> Agent:
+def build_agent(config: Config, root: Path, yolo: bool = False, prompt: SystemPrompt | None = None) -> Agent:
     tools = ToolRegistry(
         timeout=config["tools.timeout"],
         max_output_chars=config["tools.max_output_chars"],
@@ -56,7 +51,7 @@ def build_agent(config: Config, root: Path, yolo: bool = False) -> Agent:
         provider=build_provider(config),
         model=config.model,
         tools=tools,
-        system=SYSTEM_PROMPT,
+        system=(prompt or build_system_prompt(root)).render(),
         max_turns=config["max_turns"],
         max_tokens=config["max_tokens"],
         permissions=build_policy(config, yolo),
