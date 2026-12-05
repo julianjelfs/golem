@@ -1,0 +1,277 @@
+# Prices in US dollars per million tokens, standard tier, global routing.
+#
+# Taken on 2026-12-05 from:
+#   https://platform.claude.com/docs/en/about-claude/pricing
+#   https://developers.openai.com/api/docs/pricing
+# Prices change. Override or add models in ~/.config/golem/pricing.toml, which
+# uses this same layout and is merged over this file, model by model.
+#
+# Fields: input (uncached), output, cache_read, cache_write (Anthropic's
+# 5-minute cache writes; golem doesn't ask for 1-hour ones). A field that's
+# missing means "not published": if a call uses that kind of token, its cost is
+# reported as unknown rather than guessed.
+#
+# long_context: some models charge more for every token of a request whose
+# prompt (input + cache reads + cache writes) is over `above` tokens. Fields
+# not given there keep the standard rate.
+#
+# Not modelled: batch discounts, fast mode, US-only inference (x1.1), Haiku and
+# GPT "pro" tiers' extras, server-tool fees such as web search. golem uses none.
+
+# --- Anthropic ----------------------------------------------------------------
+
+[anthropic.claude-fable-5-2]
+input = 8.00
+output = 40.00
+cache_read = 0.20
+cache_write = 10.00
+
+[anthropic.claude-mythos-5-2]
+input = 8.00
+output = 40.00
+cache_read = 0.20
+cache_write = 10.00
+
+[anthropic.claude-fable-5-1]
+input = 10.00
+output = 50.00
+cache_read = 0.25
+cache_write = 12.50
+
+[anthropic.claude-mythos-5-1]
+input = 10.00
+output = 50.00
+cache_read = 0.25
+cache_write = 12.50
+
+[anthropic.claude-fable-5]
+input = 10.00
+output = 50.00
+cache_read = 1.00
+cache_write = 12.50
+
+[anthropic.claude-opus-5-5]
+input = 4.00
+output = 20.00
+cache_read = 0.20
+cache_write = 5.00
+
+[anthropic.claude-opus-5]
+input = 5.00
+output = 25.00
+cache_read = 0.50
+cache_write = 6.25
+
+[anthropic.claude-opus-4-8]
+input = 5.00
+output = 25.00
+cache_read = 0.50
+cache_write = 6.25
+
+[anthropic.claude-opus-4-7]
+input = 5.00
+output = 25.00
+cache_read = 0.50
+cache_write = 6.25
+
+[anthropic.claude-opus-4-6]
+input = 5.00
+output = 25.00
+cache_read = 0.50
+cache_write = 6.25
+
+[anthropic.claude-opus-4-5]
+input = 5.00
+output = 25.00
+cache_read = 0.50
+cache_write = 6.25
+
+[anthropic.claude-sonnet-5-5]
+input = 2.00
+output = 10.00
+cache_read = 0.10
+cache_write = 2.50
+
+[anthropic.claude-sonnet-5]
+input = 2.00
+output = 10.00
+cache_read = 0.20
+cache_write = 2.50
+
+[anthropic.claude-sonnet-4-6]
+input = 3.00
+output = 15.00
+cache_read = 0.30
+cache_write = 3.75
+
+[anthropic.claude-haiku-5-5]
+input = 0.10
+output = 0.50
+cache_read = 0.01
+cache_write = 0.125
+long_context = { above = 100_000, input = 0.50, output = 2.50, cache_read = 0.05, cache_write = 0.625 }
+
+[anthropic.claude-haiku-4-5]
+input = 1.00
+output = 5.00
+cache_read = 0.10
+cache_write = 1.25
+
+# --- OpenAI --------------------------------------------------------------------
+# Cache writes are left out: OpenAI's newer models publish write rates, but the
+# Chat Completions usage golem reads reports only cached reads, so golem can't
+# see writes to price them.
+
+[openai."gpt-6.2-astra"]
+input = 8.00
+output = 40.00
+cache_read = 0.40
+long_context = { above = 272_000, input = 16.00, output = 60.00, cache_read = 0.80 }
+
+[openai."gpt-6.2-sol"]
+input = 2.00
+output = 10.00
+cache_read = 0.10
+long_context = { above = 272_000, input = 4.00, output = 15.00, cache_read = 0.20 }
+
+[openai.gpt-6-astra]
+input = 10.00
+output = 50.00
+cache_read = 1.00
+long_context = { above = 272_000, input = 20.00, output = 75.00, cache_read = 2.00 }
+
+[openai."gpt-6.1-sol"]
+input = 2.00
+output = 10.00
+cache_read = 0.10
+long_context = { above = 272_000, input = 4.00, output = 15.00, cache_read = 0.20 }
+
+[openai."gpt-6.1-terra"]
+input = 1.00
+output = 5.00
+cache_read = 0.05
+long_context = { above = 272_000, input = 2.00, output = 7.50, cache_read = 0.10 }
+
+[openai.gpt-6-luna]
+input = 0.10
+output = 0.50
+cache_read = 0.01
+long_context = { above = 272_000, input = 0.20, output = 0.75, cache_read = 0.02 }
+
+[openai.gpt-6-sol]
+input = 2.00
+output = 10.00
+cache_read = 0.20
+long_context = { above = 272_000, input = 4.00, output = 15.00, cache_read = 0.40 }
+
+[openai."gpt-5.6-sol"]
+input = 5.00
+output = 30.00
+cache_read = 0.50
+long_context = { above = 272_000, input = 10.00, output = 45.00, cache_read = 1.00 }
+
+[openai."gpt-5.6-terra"]
+input = 2.00
+output = 12.00
+cache_read = 0.20
+long_context = { above = 272_000, input = 4.00, output = 18.00, cache_read = 0.40 }
+
+[openai."gpt-5.6-luna"]
+input = 0.20
+output = 1.20
+cache_read = 0.02
+long_context = { above = 272_000, input = 0.40, output = 1.80, cache_read = 0.04 }
+
+[openai."gpt-5.5"]
+input = 5.00
+output = 30.00
+cache_read = 0.50
+long_context = { above = 272_000, input = 10.00, output = 45.00, cache_read = 1.00 }
+
+[openai."gpt-5.5-pro"]
+input = 30.00
+output = 180.00
+long_context = { above = 272_000, input = 60.00, output = 270.00 }
+
+[openai."gpt-5.4"]
+input = 2.50
+output = 15.00
+cache_read = 0.25
+long_context = { above = 272_000, input = 5.00, output = 22.50, cache_read = 0.50 }
+
+[openai."gpt-5.4-pro"]
+input = 30.00
+output = 180.00
+long_context = { above = 272_000, input = 60.00, output = 270.00 }
+
+[openai."gpt-5.4-mini"]
+input = 0.75
+output = 4.50
+cache_read = 0.075
+
+[openai."gpt-5.4-nano"]
+input = 0.20
+output = 1.25
+cache_read = 0.02
+
+[openai."gpt-5.2"]
+input = 1.75
+output = 14.00
+cache_read = 0.175
+
+[openai."gpt-5.2-pro"]
+input = 21.00
+output = 168.00
+
+[openai."gpt-5.1"]
+input = 1.25
+output = 10.00
+cache_read = 0.125
+
+[openai.gpt-5]
+input = 1.25
+output = 10.00
+cache_read = 0.125
+
+[openai.gpt-5-mini]
+input = 0.25
+output = 2.00
+cache_read = 0.025
+
+[openai.gpt-5-nano]
+input = 0.05
+output = 0.40
+cache_read = 0.005
+
+[openai.gpt-5-pro]
+input = 15.00
+output = 120.00
+
+[openai."gpt-4.1"]
+input = 2.00
+output = 8.00
+cache_read = 0.50
+
+[openai."gpt-4.1-mini"]
+input = 0.40
+output = 1.60
+cache_read = 0.10
+
+[openai.gpt-4o]
+input = 2.50
+output = 10.00
+cache_read = 1.25
+
+[openai.gpt-4o-mini]
+input = 0.15
+output = 0.60
+cache_read = 0.075
+
+[openai.o3]
+input = 2.00
+output = 8.00
+cache_read = 0.50
+
+[openai.o3-pro]
+input = 20.00
+output = 80.00
