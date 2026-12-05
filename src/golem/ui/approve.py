@@ -10,6 +10,7 @@ from rich.text import Text
 
 from golem.messages import ToolCall
 from golem.permissions import Answer, Approval, Verdict
+from golem.redact import redact
 from golem.tools import Tool
 from golem.ui.render import TurnRenderer
 
@@ -36,7 +37,11 @@ class TerminalApprover:
         if renderer:
             renderer.announce(call)
             with renderer.suspended():
+                if verdict.preview:
+                    renderer.show_diff(redact(verdict.preview), call.id)
                 return await self._ask(call, tool, verdict)
+        if verdict.preview:
+            self.console.print(Text(redact(verdict.preview)))
         return await self._ask(call, tool, verdict)
 
     async def _ask(self, call: ToolCall, tool: Tool, verdict: Verdict) -> Answer:

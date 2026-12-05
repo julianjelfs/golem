@@ -26,7 +26,8 @@ src/golem/
   conversation.py     history that survives cancelled turns
   permissions.py      allow / ask / deny rules and the policy that applies them
   ui/                 terminal REPL, streaming markdown renderer, approval prompt
-  builtin_tools.py    list_dir, glob, grep, read_file (sandboxed to the project)
+  builtin_tools.py    list_dir, glob, grep, read_file, edit_file, write_file (sandboxed)
+  editing.py          exact-string edits, diffs, line-ending handling
   fs.py               sandbox, ignore-aware file listing, glob matching
   __main__.py         `golem "prompt"` CLI
 ```
@@ -88,6 +89,15 @@ user config, project config and `GOLEM_PERMISSIONS__*` (a JSON array) are combin
 project config can add `deny` and `ask` rules but not `allow`. When asked, you can
 approve once, for that exact call for the session, or for the tool for the session.
 `--yolo` skips the asking; deny rules still apply. `/permissions` shows what's in force.
+
+### Editing
+
+`edit_file` replaces one exact string (or every occurrence, with `replace_all`);
+`write_file` creates or replaces a whole file. The model must have read a file before
+changing it, and if the file has changed on disk since, the edit is refused rather than
+trampling your work. You see the diff before approving; edits that wouldn't apply are
+sent back to the model without asking you. Writes are atomic, keep the file's mode and
+its line endings. `/clear` forgets what was read.
 
 The environment variable for a nested key uses double underscores: `GOLEM_TOOLS__TIMEOUT=30`.
 

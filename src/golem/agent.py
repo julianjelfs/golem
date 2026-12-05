@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import aclosing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import AsyncIterator
 
 from golem.conversation import CANCELLED_TOOL, Conversation
@@ -179,6 +179,14 @@ class Agent:
             return None
         if verdict.decision is Decision.DENY:
             return f"Permission denied: {verdict.reason}."
+        if tool.preview:
+            try:
+                verdict = replace(verdict, preview=tool.preview(call.input))
+            except Exception as e:  # noqa: BLE001
+                # It would fail, so don't trouble the user: refuse with the error the
+                # model would have got. Never run it instead: if the preview itself
+                # is what's broken, that would skip asking for a call that changes things.
+                return f"{type(e).__name__}: {e}"
         if self.approver is None:
             return NO_ONE_TO_ASK
         answer = await self.approver(call, tool, verdict)

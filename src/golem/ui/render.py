@@ -17,6 +17,7 @@ from rich.console import Console, RenderableType
 from rich.live import Live
 from rich.markdown import Markdown
 from rich.spinner import Spinner
+from rich.syntax import Syntax
 from rich.text import Text
 
 from golem.agent import RunDone, ToolDenied, ToolFinished, ToolStarted
@@ -83,6 +84,7 @@ class TurnRenderer:
         self.tool_results: list[tuple[ToolCall, ToolResult]] = []
         self._live: Live | None = None
         self._announced: set[str] = set()  # tool calls already shown (e.g. when asking permission)
+        self._previewed: set[str] = set()  # calls whose diff was shown in the permission prompt
         self._printed_blocks = False
         self._raw_at_line_start = True
 
@@ -121,6 +123,14 @@ class TurnRenderer:
         self._announced.add(call.id)
         self._flush_text()
         self._line(Text.assemble(("● ", "cyan"), (call.name, "bold"), (f"({_summarise_args(call.input)})", "dim")))
+
+    def show_diff(self, diff: str, call_id: str | None = None) -> None:
+        if call_id:
+            self._previewed.add(call_id)
+        if not self.markdown:
+            self.chrome.print(Text(diff))
+            return
+        self.chrome.print(Syntax(diff, "diff", theme="ansi_dark", background_color="default"))
 
     def __exit__(self, *exc: object) -> None:
         self.close()
@@ -162,6 +172,8 @@ class TurnRenderer:
                 self.tool_results.append((call, result))
                 style = "red" if result.is_error else "dim"
                 self._line(Text("  ⎿  " + redact(_summarise_result(result.content)), style=style))
+                if result.display and call.id not in self._previewed:
+                    self.show_diff(redact(result.display))
                 self.status = "Thinking"
             case StreamReset():
                 # The beauty of the live region: unfinished text can simply vanish.

@@ -1,13 +1,16 @@
-"""Read-only filesystem tools. Docstrings are what the model reads, so they're written for it."""
+"""Filesystem tools. Docstrings are what the model reads, so they're written for it."""
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import stat
 from pathlib import Path
 
 from golem.fs import DEFAULT_IGNORES, Sandbox, glob_match, in_git_repo, is_binary, list_files, run
-from golem.tools import Tool, ToolRegistry
+from golem.editing import EditError, apply_edit, detect_newline, digest, snippet, unified_diff
+from golem.tools import Tool, ToolOutput, ToolRegistry
 
 MAX_GLOB_RESULTS = 200
 MAX_GREP_LINES = 250
@@ -19,10 +22,25 @@ class FileTools:
     def __init__(self, root: Path, use_ripgrep: bool | None = None):
         self.sandbox = Sandbox(root)
         self.rg = shutil.which("rg") if use_ripgrep in (None, True) else None
+        # Hash of each file's bytes when the model last read (or wrote) it. Edits
+        # are refused for files it hasn't read, or that changed since: no blind
+        # overwrites of work it has never seen, or that someone else just did.
+        self._seen: dict[Path, str] = {}
 
     def register(self, registry: ToolRegistry) -> None:
         for fn in (self.list_dir, self.glob, self.grep, self.read_file):
             registry.add(Tool.from_function(fn, subject=self.path_subject))
+        registry.add(
+            Tool.from_function(
+                self.edit_file, mutating=True, subject=self.path_subject, preview=self.preview_edit
+            )
+        )
+        registry.add(
+            Tool.from_function(
+                self.write_file, mutating=True, subject=self.path_subject, preview=self.preview_write
+            )
+        )
+        registry.on_reset(self._seen.clear)
 
     def path_subject(self, args: dict) -> str:
         """Permission rules match the project-relative path, however the model spelt it."""
@@ -145,7 +163,9 @@ class FileTools:
             raise FileNotFoundError(f"{path} is not a file")
         if is_binary(target):
             return f"{path} looks like a binary file; not shown."
-        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        data = target.read_bytes()
+        self._seen[target] = digest(data)
+        lines = data.decode("utf-8", errors="replace").splitlines()
         if not lines:
             return f"{path} is empty."
         start = max(1, offset)
@@ -166,6 +186,94 @@ class FileTools:
         if end < len(lines):
             out.append(f"[showing lines {start}-{end} of {len(lines)}; continue with offset={end + 1}]")
         return "\n".join(out)
+
+
+    # --- editing ---
+
+    async def edit_file(self, path: str, old: str, new: str, replace_all: bool = False) -> ToolOutput:
+        """Replace exact text in a file. Read the file first.
+
+        `old` must match the file exactly, including indentation and whitespace,
+        and must appear once; include enough surrounding lines to make it unique,
+        or set replace_all to change every occurrence. Copy text from read_file
+        output without the line-number prefixes.
+        """
+        target, rel, before, after, count = self._plan_edit(path, old, new, replace_all)
+        self._write(target, after)
+        first_change = len(os.path.commonprefix([before, after]))
+        return ToolOutput(
+            f"Edited {rel} ({count} replacement{'s' if count != 1 else ''}). Now reads:\n"
+            + snippet(after, first_change),
+            display=unified_diff(rel, before, after),
+        )
+
+    def preview_edit(self, args: dict) -> str:
+        _, rel, before, after, _ = self._plan_edit(
+            args["path"], args["old"], args["new"], args.get("replace_all", False)
+        )
+        return unified_diff(rel, before, after)
+
+    async def write_file(self, path: str, content: str) -> ToolOutput:
+        """Create a file, or replace one entirely. Parent directories are created as needed.
+
+        To change part of an existing file, prefer edit_file. Replacing an existing
+        file requires having read it first.
+        """
+        target, rel, before, after = self._plan_write(path, content)
+        self._write(target, after)
+        verb = "Created" if before is None else "Replaced"
+        lines = after.count("\n") + (0 if after.endswith("\n") or not after else 1)
+        return ToolOutput(f"{verb} {rel} ({lines} lines).", display=unified_diff(rel, before or "", after))
+
+    def preview_write(self, args: dict) -> str:
+        _, rel, before, after = self._plan_write(args["path"], args["content"])
+        return unified_diff(rel, before or "", after)
+
+    def _plan_edit(self, path: str, old: str, new: str, replace_all: bool) -> tuple[Path, str, str, str, int]:
+        target = self.sandbox.resolve(path)
+        if not target.exists():
+            raise FileNotFoundError(f"{path} does not exist. Use write_file to create it.")
+        before = self._current_text(path, target)
+        after, count = apply_edit(before, old, new, replace_all)
+        return target, self.sandbox.relative(target), before, after, count
+
+    def _plan_write(self, path: str, content: str) -> tuple[Path, str, str | None, str]:
+        target = self.sandbox.resolve(path)
+        before = self._current_text(path, target) if target.exists() else None
+        if before is not None and detect_newline(before) == "\r\n" and "\r\n" not in content:
+            content = content.replace("\n", "\r\n")  # keep the file's line-ending style
+        return target, self.sandbox.relative(target), before, content
+
+    def _current_text(self, path: str, target: Path) -> str:
+        if not target.is_file():
+            raise EditError(f"{path} is not a regular file.")
+        data = target.read_bytes()
+        seen = self._seen.get(target)
+        if seen is None:
+            raise EditError(f"Read {path} with read_file before changing it.")
+        if seen != digest(data):
+            raise EditError(
+                f"{path} has changed since you last read it (the user or a command may have "
+                "edited it). Read it again before changing it."
+            )
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise EditError(f"{path} isn't UTF-8 text, so it can't be edited here.")
+
+    def _write(self, target: Path, text: str) -> None:
+        """Write atomically: a crash mid-write leaves the old file, not half a new one."""
+        target.parent.mkdir(parents=True, exist_ok=True)
+        data = text.encode("utf-8")
+        tmp = target.with_name(f".{target.name}.golem-tmp")
+        try:
+            tmp.write_bytes(data)
+            if target.exists():
+                os.chmod(tmp, stat.S_IMODE(target.stat().st_mode))
+            os.replace(tmp, target)
+        finally:
+            tmp.unlink(missing_ok=True)
+        self._seen[target] = digest(data)
 
 
 def _strip_dot_slash(line: str) -> str:

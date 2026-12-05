@@ -34,6 +34,8 @@ class ToolResult:
     tool_call_id: str
     content: str
     is_error: bool = False
+    # For the user, not the model (e.g. a diff). Never sent to a provider.
+    display: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
