@@ -29,6 +29,7 @@ src/golem/
   builtin_tools.py    list_dir, glob, grep, read_file, edit_file, write_file (sandboxed)
   editing.py          exact-string edits, diffs, line-ending handling
   context.py          system prompt: prompts/system.md + GOLEM.md files + environment
+  pricing.py          prices (pricing.toml) -> dollars, metered per call
   shell.py            the shell tool, and splitting commands for permission rules
   fs.py               sandbox, ignore-aware file listing, glob matching
   __main__.py         `golem "prompt"` CLI
@@ -91,6 +92,16 @@ user config, project config and `GOLEM_PERMISSIONS__*` (a JSON array) are combin
 project config can add `deny` and `ask` rules but not `allow`. When asked, you can
 approve once, for that exact call for the session, or for the tool for the session.
 `--yolo` skips the asking; deny rules still apply. `/permissions` shows what's in force.
+
+### Cost
+
+Each turn's footer shows what it cost, and the session total; `/cost` breaks it down by
+model and kind of token. Prices come from `src/golem/pricing.toml`, copied from the
+providers' pricing pages (with the date). Add or override models in
+`~/.config/golem/pricing.toml`, same layout. A model with no price has its tokens
+counted and its cost shown as unknown, with a warning, rather than guessed. Calls that
+fail or are cancelled part-way are counted from whatever usage the provider had
+reported by then, and every retry attempt counts separately.
 
 ### Instructions
 

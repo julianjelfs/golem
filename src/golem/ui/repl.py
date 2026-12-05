@@ -19,6 +19,7 @@ from prompt_toolkit.history import FileHistory
 from prompt_toolkit.key_binding import KeyBindings
 from rich.console import Console
 from rich.rule import Rule
+from rich.table import Table
 from rich.text import Text
 
 from golem.agent import Agent
@@ -26,6 +27,7 @@ from golem.context import SystemPrompt, describe_context
 from golem.conversation import Conversation
 from golem.messages import MessageStop, ToolCall, ToolResult, Usage
 from golem.providers import ProviderError
+from golem.pricing import KINDS, Meter, format_dollars
 from golem.redact import redact
 from golem.ui.approve import TerminalApprover
 from golem.ui.render import TurnRenderer
@@ -37,7 +39,7 @@ COMMANDS = {
     "/clear": "start a new conversation",
     "/model [id]": "show or change the model",
     "/tools": "show the full output of the last turn's tool calls",
-    "/usage": "token totals for this session",
+    "/cost": "tokens and money spent this session, by model (also /usage)",
     "/permissions": "show permission rules, including this session's approvals",
     "/context": "show the system prompt and which instruction files went into it",
 }
@@ -72,8 +74,10 @@ class Repl:
         prompter: Prompter | None = None,
         approval_prompter: Prompter | None = None,
         prompt: SystemPrompt | None = None,
+        meter: Meter | None = None,
     ):
         self.prompt = prompt
+        self.meter = meter
         self.agent = agent
         self.console = console
         self.prompter = prompter or make_prompt_session()
@@ -116,7 +120,7 @@ class Repl:
     async def turn(self, text: str) -> None:
         self.conversation.add_user_text(text)
         loop = asyncio.get_running_loop()
-        renderer = self._renderer = TurnRenderer(self.console)
+        renderer = self._renderer = TurnRenderer(self.console, meter=self.meter)
         try:
             with no_echo(), renderer:
                 self.current_task = asyncio.create_task(self._drive(renderer))
@@ -176,15 +180,18 @@ class Repl:
                 for call, result in self.last_tools:
                     self.console.print(Rule(f"{call.name} {call.input}", align="left", style="dim"))
                     self.console.print(Text(redact(result.content), style="red" if result.is_error else ""))
-            case "/usage":
-                u = self.usage
-                self.console.print(
-                    Text(
-                        f"{u.input_tokens:,} in · {u.output_tokens:,} out · "
-                        f"{u.cache_read_tokens:,} cache read · {u.cache_write_tokens:,} cache write",
-                        style="dim",
+            case "/cost" | "/usage":
+                if self.meter is not None:
+                    self.console.print(cost_table(self.meter))
+                else:  # no metering: tokens from completed calls are all we know
+                    u = self.usage
+                    self.console.print(
+                        Text(
+                            f"{u.input_tokens:,} in · {u.output_tokens:,} out · "
+                            f"{u.cache_read_tokens:,} cache read · {u.cache_write_tokens:,} cache write",
+                            style="dim",
+                        )
                     )
-                )
             case "/permissions":
                 self.console.print(Text(self.agent.permissions.describe(), style="dim"))
             case "/context":
@@ -192,6 +199,29 @@ class Repl:
             case _:
                 self.console.print(Text(f"Unknown command {name}; /help lists them.", style="yellow"))
         return True
+
+
+def cost_table(meter: Meter) -> Table | Text:
+    """/cost: tokens and dollars by model and kind of token."""
+    if not meter.lines:
+        return Text("Nothing spent yet.", style="dim")
+    labels = {"input": "input", "output": "output", "cache_read": "cache read", "cache_write": "cache write"}
+    table = Table(box=None, pad_edge=False, header_style="bold")
+    table.add_column("model")
+    table.add_column("calls", justify="right")
+    for kind in KINDS:
+        table.add_column(labels[kind], justify="right")
+    table.add_column("total", justify="right")
+    for (provider, model), line in sorted(meter.lines.items()):
+        u = line.usage
+        tokens = {"input": u.input_tokens, "output": u.output_tokens,
+                  "cache_read": u.cache_read_tokens, "cache_write": u.cache_write_tokens}
+        calls = f"{line.calls}" + (f" ({line.incomplete} incomplete)" if line.incomplete else "")
+        cells = [f"{tokens[k]:,}\n{format_dollars(getattr(line.cost, k))}" for k in KINDS]
+        table.add_row(f"{provider}/{model}", calls, *cells, format_dollars(line.cost.total))
+    if len(meter.lines) > 1:
+        table.add_row("total", "", *[""] * len(KINDS), format_dollars(meter.cost.total), style="bold")
+    return table
 
 
 class _on_sigint:

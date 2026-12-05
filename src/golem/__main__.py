@@ -19,10 +19,11 @@ from pathlib import Path
 
 from rich.console import Console
 
-from golem.app import build_agent
+from golem.app import build_agent, build_meter
 from golem.config import ConfigError, load_config
 from golem.context import build_system_prompt, describe_context
 from golem.credentials import ENV_VARS, CredentialError, delete_api_key, find_api_key, store_api_key
+from golem.pricing import PricingError
 from golem.providers import ProviderError
 from golem.redact import configure_logging, redact
 from golem.ui.approve import TerminalApprover
@@ -36,12 +37,12 @@ def _err(text: str) -> None:
     print(redact(text), file=sys.stderr, flush=True)
 
 
-async def _one_shot(agent, prompt: str, can_ask: bool) -> None:
+async def _one_shot(agent, prompt: str, can_ask: bool, meter=None) -> None:
     out = Console()
     # In a terminal everything goes to one console. Piped, only the model's text
     # goes to stdout, so `golem "..." > answer.md` captures just the answer.
     chrome = out if out.is_terminal else Console(stderr=True)
-    renderer = TurnRenderer(out, chrome)
+    renderer = TurnRenderer(out, chrome, meter=meter)
     if can_ask:
         from prompt_toolkit import PromptSession
 
@@ -57,16 +58,17 @@ def _run(args: argparse.Namespace) -> None:
         flags={"provider": args.provider, "model": args.model, "max_tokens": args.max_tokens},
     )
     prompt = build_system_prompt(Path.cwd())
-    agent = build_agent(config, Path.cwd(), yolo=args.yolo, prompt=prompt)
+    meter = build_meter()
+    agent = build_agent(config, Path.cwd(), yolo=args.yolo, prompt=prompt, meter=meter)
     if args.yolo:
         _err("golem: --yolo: tool calls run without asking (deny rules still apply)")
     if args.prompt is not None:
-        asyncio.run(_one_shot(agent, args.prompt, can_ask=sys.stdin.isatty()))
+        asyncio.run(_one_shot(agent, args.prompt, can_ask=sys.stdin.isatty(), meter=meter))
     elif not sys.stdin.isatty():
         # stdin is the prompt, so there's no one to ask: calls needing approval are refused.
-        asyncio.run(_one_shot(agent, sys.stdin.read(), can_ask=False))
+        asyncio.run(_one_shot(agent, sys.stdin.read(), can_ask=False, meter=meter))
     else:
-        asyncio.run(Repl(agent, Console(), prompt=prompt).run())
+        asyncio.run(Repl(agent, Console(), prompt=prompt, meter=meter).run())
 
 
 def _config_command(argv: list[str]) -> None:
@@ -125,7 +127,7 @@ def main() -> None:
             {"config": _config_command, "auth": _auth_command, "context": _context_command}[argv[0]](argv[1:])
         else:
             _prompt_command(argv)
-    except (ConfigError, CredentialError) as e:
+    except (ConfigError, CredentialError, PricingError) as e:
         _err(f"golem: {e}")
         sys.exit(2)
     except ProviderError as e:

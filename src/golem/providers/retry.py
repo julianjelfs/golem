@@ -29,7 +29,7 @@ from typing import AsyncIterator, Awaitable, Callable
 
 import httpx
 
-from golem.messages import Request, Retrying, StreamEvent, StreamReset
+from golem.messages import Request, Retrying, StreamEvent, StreamReset, UsageUpdate
 from golem.providers.base import Provider, ProviderError
 
 log = logging.getLogger("golem.retry")
@@ -79,7 +79,8 @@ class RetryingProvider:
             try:
                 async with aclosing(self.inner.stream(request)) as events:
                     async for event in events:
-                        emitted = True
+                        # Usage bookkeeping isn't output anyone has seen.
+                        emitted = emitted or not isinstance(event, UsageUpdate)
                         yield event
                 return
             except Exception as e:  # noqa: BLE001 - filtered just below

@@ -31,6 +31,7 @@ from golem.messages import (
     ToolCallStart,
     ToolResult,
 )
+from golem.pricing import Meter, format_dollars
 from golem.redact import redact
 
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -75,8 +76,16 @@ def _summarise_result(content: str, limit: int = 100) -> str:
 class TurnRenderer:
     """Renders one run of the agent. Use as a context manager."""
 
-    def __init__(self, console: Console, chrome: Console | None = None, markdown: bool | None = None):
+    def __init__(
+        self,
+        console: Console,
+        chrome: Console | None = None,
+        markdown: bool | None = None,
+        meter: Meter | None = None,
+    ):
         self.console = console
+        self.meter = meter
+        self._cost_at_start = meter.cost if meter else None
         self.chrome = chrome or console  # tool calls, notices, footer
         self.markdown = console.is_terminal if markdown is None else markdown
         self.pending = ""
@@ -191,15 +200,30 @@ class TurnRenderer:
                 parts = [f"{result.turns} model call{'s' if result.turns != 1 else ''}", f"{u.input_tokens:,} in", f"{u.output_tokens:,} out"]
                 if u.cache_read_tokens:
                     parts.append(f"{u.cache_read_tokens:,} cached")
+                if self.meter is not None:
+                    parts.append(self._cost_summary())
                 if result.stop_reason not in (StopReason.END_TURN,):
                     parts.append(f"stopped: {getattr(result.stop_reason, 'value', result.stop_reason)}")
                 self._line(Text(" · ".join(parts), style="dim"))
+                for warning in self.meter.take_warnings() if self.meter else []:
+                    self._line(Text(warning, style="yellow"))
         self._refresh()
+
+    def _cost_summary(self) -> str:
+        """This turn's cost, plus the session's once there's been more than one turn."""
+        assert self.meter is not None and self._cost_at_start is not None
+        before, now = self._cost_at_start.total, self.meter.cost.total
+        turn = "cost unknown" if before is None or now is None else format_dollars(now - before)
+        if before == 0 or now is None:
+            return turn
+        return f"{turn} (session {format_dollars(now)})"
 
     def cancelled(self) -> None:
         self._flush_text()
         self.status = None
-        self._line(Text("[cancelled]", style="yellow"))
+        # A cancelled turn has usually cost something already.
+        spent = f" · {self._cost_summary()}" if self.meter is not None else ""
+        self._line(Text("[cancelled]", style="yellow") + Text(spent, style="dim"))
 
     def error(self, message: str) -> None:
         self._flush_text()

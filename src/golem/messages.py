@@ -193,6 +193,19 @@ class StreamReset:
     error: Exception
 
 
+@dataclass(frozen=True)
+class UsageUpdate:
+    """Usage so far in a stream that hasn't finished: what's been billed if it never does.
+
+    Anthropic reports input usage at the start of a stream and output as it
+    goes, so a stream that fails or is cancelled part-way still cost something.
+    The metering layer consumes these; they don't reach the agent.
+    """
+
+    usage: Usage
+    model: str
+
+
 StreamEvent = (
-    TextDelta | ToolCallStart | ToolCallDelta | BlockStop | MessageStop | Retrying | StreamReset
+    TextDelta | ToolCallStart | ToolCallDelta | BlockStop | MessageStop | Retrying | StreamReset | UsageUpdate
 )

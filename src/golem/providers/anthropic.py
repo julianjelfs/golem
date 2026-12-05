@@ -24,6 +24,7 @@ from golem.messages import (
     ToolCallStart,
     ToolResult,
     Usage,
+    UsageUpdate,
 )
 from golem.providers.base import (
     ProviderError,
@@ -97,17 +98,20 @@ def block_from_wire(data: dict[str, Any]) -> Text | ToolCall | Opaque:
             return Opaque(NAME, data)
 
 
+def usage_from_wire(u: dict[str, Any]) -> Usage:
+    return Usage(
+        input_tokens=u.get("input_tokens") or 0,
+        output_tokens=u.get("output_tokens") or 0,
+        cache_read_tokens=u.get("cache_read_input_tokens") or 0,
+        cache_write_tokens=u.get("cache_creation_input_tokens") or 0,
+    )
+
+
 def response_from_wire(data: dict[str, Any]) -> Response:
-    u = data.get("usage") or {}
     return Response(
         message=Message("assistant", [block_from_wire(b) for b in data.get("content", [])]),
         stop_reason=_STOP_REASONS.get(data.get("stop_reason") or "", StopReason.OTHER),
-        usage=Usage(
-            input_tokens=u.get("input_tokens") or 0,
-            output_tokens=u.get("output_tokens") or 0,
-            cache_read_tokens=u.get("cache_read_input_tokens") or 0,
-            cache_write_tokens=u.get("cache_creation_input_tokens") or 0,
-        ),
+        usage=usage_from_wire(data.get("usage") or {}),
         model=data.get("model", ""),
         raw=data,
     )
@@ -131,7 +135,7 @@ class _StreamState:
         match data.get("type"):
             case "message_start":
                 self.message = dict(data["message"])
-                return []
+                return [self._usage()]
             case "content_block_start":
                 i, block = data["index"], dict(data["content_block"])
                 self.blocks[i] = block
@@ -152,7 +156,7 @@ class _StreamState:
                 usage = self.message.setdefault("usage", {})
                 # message_delta usage is cumulative; null means "unchanged".
                 usage.update({k: v for k, v in (data.get("usage") or {}).items() if v is not None})
-                return []
+                return [self._usage()]
             case "message_stop":
                 self.message["content"] = [self.blocks[i] for i in sorted(self.blocks)]
                 self.done = True
@@ -161,6 +165,9 @@ class _StreamState:
                 raise _stream_error(data.get("error") or {})
             case _:
                 return []  # ping, and anything added after this was written
+
+    def _usage(self) -> UsageUpdate:
+        return UsageUpdate(usage_from_wire(self.message.get("usage") or {}), self.message.get("model", ""))
 
     def _delta(self, i: int, delta: dict[str, Any]) -> list[StreamEvent]:
         block = self.blocks[i]
