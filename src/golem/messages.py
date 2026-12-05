@@ -128,3 +128,48 @@ class Response:
     usage: Usage
     model: str
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+
+# --- Streaming events -------------------------------------------------------
+#
+# Providers stream these. `index` identifies a block within the message being
+# built; it is stable for the life of the block but not necessarily contiguous.
+
+
+@dataclass(frozen=True)
+class TextDelta:
+    index: int
+    text: str
+
+
+@dataclass(frozen=True)
+class ToolCallStart:
+    index: int
+    id: str
+    name: str
+
+
+@dataclass(frozen=True)
+class ToolCallDelta:
+    """A fragment of the tool's JSON arguments. Not parseable until BlockStop."""
+
+    index: int
+    partial_json: str
+
+
+@dataclass(frozen=True)
+class BlockStop:
+    """A block is complete. `block` is its final, parsed form."""
+
+    index: int
+    block: Block
+
+
+@dataclass(frozen=True)
+class MessageStop:
+    """The stream is complete. Always the last event of a successful stream."""
+
+    response: Response
+
+
+StreamEvent = TextDelta | ToolCallStart | ToolCallDelta | BlockStop | MessageStop

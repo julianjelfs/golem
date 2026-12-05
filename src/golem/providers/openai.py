@@ -1,4 +1,4 @@
-"""OpenAI Chat Completions over raw HTTP.
+"""OpenAI Chat Completions over raw HTTP, streamed.
 
 Note how differently OpenAI models the same ideas:
 - the system prompt is a message, not a separate field;
@@ -11,21 +11,33 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any
+from typing import Any, AsyncIterator
 
 import httpx
 
 from golem.messages import (
+    BlockStop,
     Message,
+    MessageStop,
     Request,
     Response,
     StopReason,
+    StreamEvent,
     Text,
+    TextDelta,
     ToolCall,
+    ToolCallDelta,
+    ToolCallStart,
     ToolResult,
     Usage,
 )
-from golem.providers.base import raise_for_status
+from golem.providers.base import (
+    ProviderError,
+    StreamIncomplete,
+    parse_tool_arguments,
+    raise_for_status,
+)
+from golem.providers.sse import SSEEvent, iter_sse
 
 NAME = "openai"
 
@@ -88,16 +100,6 @@ def request_to_wire(req: Request) -> dict[str, Any]:
     return body
 
 
-def _parse_arguments(raw: str) -> dict[str, Any]:
-    try:
-        parsed = json.loads(raw) if raw else {}
-    except json.JSONDecodeError:
-        # Hand the mess to the tool layer, whose validation will reject it and
-        # tell the model what went wrong.
-        return {"__invalid_json__": raw}
-    return parsed if isinstance(parsed, dict) else {"__invalid_json__": raw}
-
-
 def response_from_wire(data: dict[str, Any]) -> Response:
     choice = data["choices"][0]
     msg = choice["message"]
@@ -106,7 +108,7 @@ def response_from_wire(data: dict[str, Any]) -> Response:
         blocks.append(Text(msg["content"]))
     for c in msg.get("tool_calls") or []:
         fn = c["function"]
-        blocks.append(ToolCall(c["id"], fn["name"], _parse_arguments(fn.get("arguments", ""))))
+        blocks.append(ToolCall(c["id"], fn["name"], parse_tool_arguments(fn.get("arguments", ""))))
 
     u = data.get("usage") or {}
     cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
@@ -123,6 +125,87 @@ def response_from_wire(data: dict[str, Any]) -> Response:
     )
 
 
+def _block_index(tool_index: int) -> int:
+    # OpenAI has no content blocks: text is one stream, tool calls are numbered from 0.
+    # Neutral indices: text is 0, tool call n is n + 1.
+    return tool_index + 1
+
+
+class _StreamState:
+    """Rebuilds a non-streaming response body from chunks, then parses it as usual."""
+
+    def __init__(self) -> None:
+        self.model = ""
+        self.text: list[str] = []
+        self.tools: dict[int, dict[str, str]] = {}
+        self.finish_reason: str | None = None
+        self.usage: dict[str, Any] = {}
+        self.done = False
+
+    def feed(self, sse: SSEEvent) -> list[StreamEvent]:
+        if sse.data.strip() == "[DONE]":
+            return self._finish()
+        data = json.loads(sse.data)
+        if "error" in data:
+            raise _stream_error(data["error"])
+        self.model = data.get("model") or self.model
+        if data.get("usage"):  # only on the final chunk, with include_usage
+            self.usage = data["usage"]
+
+        out: list[StreamEvent] = []
+        for choice in data.get("choices") or []:
+            if choice.get("index", 0) != 0:
+                continue
+            delta = choice.get("delta") or {}
+            if delta.get("content"):
+                self.text.append(delta["content"])
+                out.append(TextDelta(0, delta["content"]))
+            for tc in delta.get("tool_calls") or []:
+                n = tc["index"]
+                fn = tc.get("function") or {}
+                if n not in self.tools:
+                    self.tools[n] = {"id": tc.get("id", ""), "name": fn.get("name", ""), "arguments": ""}
+                    out.append(ToolCallStart(_block_index(n), self.tools[n]["id"], self.tools[n]["name"]))
+                if fn.get("arguments"):
+                    self.tools[n]["arguments"] += fn["arguments"]
+                    out.append(ToolCallDelta(_block_index(n), fn["arguments"]))
+            if choice.get("finish_reason"):
+                self.finish_reason = choice["finish_reason"]
+        return out
+
+    def _finish(self) -> list[StreamEvent]:
+        tool_order = sorted(self.tools)
+        message: dict[str, Any] = {"role": "assistant", "content": "".join(self.text) or None}
+        if tool_order:
+            message["tool_calls"] = [
+                {
+                    "id": self.tools[n]["id"],
+                    "type": "function",
+                    "function": {"name": self.tools[n]["name"], "arguments": self.tools[n]["arguments"]},
+                }
+                for n in tool_order
+            ]
+        response = response_from_wire(
+            {
+                "model": self.model,
+                "choices": [{"index": 0, "message": message, "finish_reason": self.finish_reason}],
+                "usage": self.usage,
+            }
+        )
+        # response_from_wire puts text (if any) first, then tool calls in order.
+        indices = ([0] if self.text else []) + [_block_index(n) for n in tool_order]
+        self.done = True
+        return [BlockStop(i, b) for i, b in zip(indices, response.message.content)] + [
+            MessageStop(response)
+        ]
+
+
+def _stream_error(error: dict[str, Any]) -> ProviderError:
+    kind = f"{error.get('type', '')} {error.get('code', '')}"
+    status = 429 if "rate_limit" in kind else 500 if "server_error" in kind else 400
+    return ProviderError(NAME, status, json.dumps(error))
+
+
 class OpenAIProvider:
     name = NAME
 
@@ -137,11 +220,21 @@ class OpenAIProvider:
         self._base_url = base_url.rstrip("/")
         self._client = client or httpx.AsyncClient(timeout=timeout)
 
-    async def complete(self, request: Request) -> Response:
-        resp = await self._client.post(
+    async def stream(self, request: Request) -> AsyncIterator[StreamEvent]:
+        body = request_to_wire(request) | {
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        async with self._client.stream(
+            "POST",
             f"{self._base_url}/v1/chat/completions",
-            json=request_to_wire(request),
+            json=body,
             headers={"authorization": f"Bearer {self._api_key}"},
-        )
-        raise_for_status(NAME, resp)
-        return response_from_wire(resp.json())
+        ) as resp:
+            await raise_for_status(NAME, resp)
+            state = _StreamState()
+            async for sse in iter_sse(resp.aiter_lines()):
+                for event in state.feed(sse):
+                    yield event
+            if not state.done:
+                raise StreamIncomplete(NAME, "stream ended before [DONE]")

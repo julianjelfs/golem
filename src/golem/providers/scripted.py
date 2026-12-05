@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from golem.messages import Request, Response
+from typing import AsyncIterator
+
+from golem.messages import Request, Response, StreamEvent
+from golem.providers.base import events_from_response
 
 
 class ScriptedProvider:
@@ -12,8 +15,9 @@ class ScriptedProvider:
         self._responses = list(responses)
         self.requests: list[Request] = []
 
-    async def complete(self, request: Request) -> Response:
+    async def stream(self, request: Request) -> AsyncIterator[StreamEvent]:
         self.requests.append(request)
         if not self._responses:
             raise RuntimeError("ScriptedProvider ran out of responses")
-        return self._responses.pop(0)
+        async for event in events_from_response(self._responses.pop(0)):
+            yield event

@@ -16,9 +16,9 @@ A golem is clay brought to life by words written on it. It does exactly what it 
 ```
 src/golem/
   messages.py         neutral types: Message, blocks, Usage, Request, Response
-  providers/          anthropic.py, openai.py (raw httpx), scripted.py (tests)
+  providers/          anthropic.py, openai.py (raw httpx, streamed), sse.py, scripted.py (tests)
   tools.py            registry: type hints -> JSON Schema, validation, timeouts, truncation
-  agent.py            the loop
+  agent.py            the loop, as a stream of events any UI can consume
   builtin_tools.py    list_dir, read_file (sandboxed to cwd)
   __main__.py         `golem "prompt"` CLI
 ```
@@ -35,24 +35,8 @@ uv run golem --provider openai --model <model> "..."
 
 ## Roadmap
 
-- [x] Neutral message model
-- [x] Anthropic + OpenAI adapters (non-streaming)
-- [x] Agent loop with parallel tool calls and max-turn guard
-- [x] Tool registry: schema from type hints, validation, timeouts, output truncation
-- [ ] Streaming (SSE parsing for both providers; the loop consumes events)
-- [ ] Retries: exponential backoff with jitter, honour `retry-after`
-- [ ] Rate limiting: token buckets for requests/min and tokens/min, per provider
-- [ ] Cost tracking: pricing table in config, cost per call/run/session
-- [ ] Budgets: per-run token and money limits, graceful wind-down
-- [ ] Structured trace log (JSONL) and replay
-- [ ] Prompt caching (Anthropic `cache_control` breakpoints; verify via `cache_read_tokens`)
-- [ ] Context management: window tracking, tool-result clearing, summarisation, compaction
-- [ ] Permissions: allow / deny / ask per tool
-- [ ] MCP client: stdio, then streamable HTTP; tools into the registry
-- [ ] Model router: rules first, fallback on overload/refusal
-- [ ] Auth: key resolution per provider, secrets kept out of logs
-- [ ] Memory: file-based first, retrieval only if earned
-- [ ] Eval set: a handful of tasks to rerun after every change
+Tracked as [issues](https://github.com/julianjelfs/golem/issues), grouped into [milestones](https://github.com/julianjelfs/golem/milestones):
+M1 makes it usable in a terminal, M2 makes it survive long sessions, M3 adds MCP, routing, memory and friends.
 
 ## Caveats
 
