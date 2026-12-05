@@ -9,10 +9,12 @@ from golem.builtin_tools import register_builtins
 from golem.config import Config
 from golem.context import SystemPrompt, build_system_prompt
 from golem.credentials import require_api_key
+from golem.conversation import Conversation
 from golem.permissions import PermissionPolicy
 from golem.pricing import Meter, MeteredProvider, PriceTable, user_pricing_path
 from golem.providers import AnthropicProvider, OpenAIProvider, RetryingProvider, RetryPolicy
 from golem.providers.base import Provider
+from golem.sessions import SessionInfo, SessionStore, repair_loaded, sessions_dir
 from golem.tools import ToolRegistry
 
 
@@ -71,3 +73,27 @@ def build_agent(
         max_tokens=config["max_tokens"],
         permissions=build_policy(config, yolo),
     )
+
+
+def session_store() -> SessionStore:
+    return SessionStore(sessions_dir())
+
+
+def new_conversation(config: Config, root: Path, store: SessionStore | None = None) -> Conversation:
+    """An empty conversation, saved as it goes unless sessions.save is off."""
+    if not config["sessions.save"]:
+        return Conversation()
+    return Conversation(journal=(store or session_store()).create(root, config["provider"], config.model))
+
+
+def resume_conversation(
+    config: Config, root: Path, ref: str, store: SessionStore | None = None
+) -> tuple[Conversation, SessionInfo]:
+    """A saved conversation, repaired if it was cut off mid-turn, carrying on in the same file."""
+    store = store or session_store()
+    info = store.find(ref, root)
+    journal, messages = store.resume(info)
+    conversation = Conversation(messages, journal if config["sessions.save"] else None)
+    for message in repair_loaded(messages):
+        conversation.append(message)
+    return conversation, info

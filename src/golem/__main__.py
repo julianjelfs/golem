@@ -4,6 +4,8 @@
     golem "prompt"                    one-shot (or pipe the prompt in on stdin)
     golem config                      show effective config and where each value came from
     golem context                     show the system prompt this directory would get
+    golem sessions [--all]            list saved sessions (this directory's, or all)
+    golem --resume [ID] ["prompt"]    carry on with the latest session here, or the one given
     golem auth set|clear <provider>   store or remove an API key in the OS keyring
 
 Shared flags for the first two: --provider, --model, --max-tokens, --yolo.
@@ -14,12 +16,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 import getpass
+import signal
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from rich.console import Console
 
-from golem.app import build_agent, build_meter
+from golem.app import build_agent, build_meter, new_conversation, resume_conversation, session_store
+from golem.sessions import Journal, SessionError
 from golem.config import ConfigError, load_config
 from golem.context import build_system_prompt, describe_context
 from golem.credentials import ENV_VARS, CredentialError, delete_api_key, find_api_key, store_api_key
@@ -30,14 +35,14 @@ from golem.ui.approve import TerminalApprover
 from golem.ui.render import TurnRenderer
 from golem.ui.repl import Repl
 
-SUBCOMMANDS = ("config", "auth", "context")
+SUBCOMMANDS = ("config", "auth", "context", "sessions")
 
 
 def _err(text: str) -> None:
     print(redact(text), file=sys.stderr, flush=True)
 
 
-async def _one_shot(agent, prompt: str, can_ask: bool, meter=None) -> None:
+async def _one_shot(agent, conversation, prompt: str, can_ask: bool, meter=None) -> None:
     out = Console()
     # In a terminal everything goes to one console. Piped, only the model's text
     # goes to stdout, so `golem "..." > answer.md` captures just the answer.
@@ -47,9 +52,12 @@ async def _one_shot(agent, prompt: str, can_ask: bool, meter=None) -> None:
         from prompt_toolkit import PromptSession
 
         agent.approver = TerminalApprover(chrome, PromptSession(), lambda: renderer)
+    conversation.add_user_text(prompt)
     with renderer:
-        async for event in agent.stream(prompt):
+        async for event in agent.stream(conversation):
             renderer.handle(event)
+    if isinstance(conversation.journal, Journal) and conversation.journal.path.exists():
+        _err(f"golem: session saved; continue with: golem --resume {conversation.journal.id}")
 
 
 def _run(args: argparse.Namespace) -> None:
@@ -62,13 +70,48 @@ def _run(args: argparse.Namespace) -> None:
     agent = build_agent(config, Path.cwd(), yolo=args.yolo, prompt=prompt, meter=meter)
     if args.yolo:
         _err("golem: --yolo: tool calls run without asking (deny rules still apply)")
+    store = session_store()
+    resumed = None
+    if args.resume:
+        conversation, resumed = resume_conversation(config, Path.cwd(), args.resume, store)
+    else:
+        conversation = new_conversation(config, Path.cwd(), store)
     if args.prompt is not None:
-        asyncio.run(_one_shot(agent, args.prompt, can_ask=sys.stdin.isatty(), meter=meter))
+        _run_until_hung_up(_one_shot(agent, conversation, args.prompt, can_ask=sys.stdin.isatty(), meter=meter))
     elif not sys.stdin.isatty():
         # stdin is the prompt, so there's no one to ask: calls needing approval are refused.
-        asyncio.run(_one_shot(agent, sys.stdin.read(), can_ask=False, meter=meter))
+        _run_until_hung_up(_one_shot(agent, conversation, sys.stdin.read(), can_ask=False, meter=meter))
     else:
-        asyncio.run(Repl(agent, Console(), prompt=prompt, meter=meter).run())
+        repl = Repl(
+            agent, Console(), prompt=prompt, meter=meter, conversation=conversation,
+            new_conversation=lambda: new_conversation(config, Path.cwd(), store), resumed=resumed,
+        )
+        _run_until_hung_up(repl.run())
+
+
+def _run_until_hung_up(main) -> None:
+    """Run `main`, cancelling it cleanly if the terminal closes (SIGHUP) or we're asked to stop (SIGTERM).
+
+    Their default action kills Python on the spot, which would orphan any shell
+    command still running (it has its own process group, so the signal doesn't
+    reach it). Cancelling instead runs the same clean-up as Ctrl-C: tools are
+    killed, the conversation is repaired and saved, and it can be resumed.
+    """
+
+    async def runner():
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        for sig in (signal.SIGHUP, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, task.cancel)
+            except (NotImplementedError, RuntimeError, AttributeError):
+                pass  # Windows
+        try:
+            await main
+        except asyncio.CancelledError:
+            pass  # hung up: we've cleaned up; exit quietly
+
+    asyncio.run(runner())
 
 
 def _config_command(argv: list[str]) -> None:
@@ -79,6 +122,20 @@ def _config_command(argv: list[str]) -> None:
     for provider in ENV_VARS:
         found = find_api_key(provider)
         print(f"{provider} API key: {'set, from ' + found.source if found else 'not found'}")
+
+
+def _sessions_command(argv: list[str]) -> None:
+    parser = argparse.ArgumentParser(prog="golem sessions", description="List saved sessions, most recent first")
+    parser.add_argument("--all", action="store_true", help="every directory's, not just this one's")
+    args = parser.parse_args(argv)
+    sessions = session_store().list(None if args.all else Path.cwd())
+    if not sessions:
+        print("No saved sessions" + ("." if args.all else " for this directory; try --all."))
+        return
+    for s in sessions:
+        when = datetime.fromtimestamp(s.updated).strftime("%Y-%m-%d %H:%M")
+        where = f"  {s.cwd}" if args.all else ""
+        print(f"{s.id}  {when}  {s.messages:>4} msgs  {redact(s.first_prompt)}{where}")
 
 
 def _context_command(argv: list[str]) -> None:
@@ -104,11 +161,16 @@ def _auth_command(argv: list[str]) -> None:
 
 
 def _prompt_command(argv: list[str]) -> None:
-    parser = argparse.ArgumentParser(prog="golem", epilog="Also: golem config, golem context, golem auth")
+    parser = argparse.ArgumentParser(prog="golem", epilog="Also: golem sessions, golem config, golem context, golem auth")
     parser.add_argument("prompt", nargs="?", help="omit for an interactive session")
     parser.add_argument("--provider", choices=["anthropic", "openai"])
     parser.add_argument("--model")
     parser.add_argument("--max-tokens", type=int)
+    parser.add_argument(
+        "--resume", nargs="?", const="latest", metavar="ID",
+        help="continue a saved session: the latest in this directory, or the id given "
+        "(to resume the latest and send a prompt: --resume latest \"prompt\")",
+    )
     parser.add_argument(
         "--yolo",
         action="store_true",
@@ -124,10 +186,11 @@ def main() -> None:
         # A bare word that names a subcommand is the subcommand. To send the
         # prompt "config" to the model, quote something around it.
         if argv and argv[0] in SUBCOMMANDS:
-            {"config": _config_command, "auth": _auth_command, "context": _context_command}[argv[0]](argv[1:])
+            {"config": _config_command, "auth": _auth_command, "context": _context_command,
+             "sessions": _sessions_command}[argv[0]](argv[1:])
         else:
             _prompt_command(argv)
-    except (ConfigError, CredentialError, PricingError) as e:
+    except (ConfigError, CredentialError, PricingError, SessionError) as e:
         _err(f"golem: {e}")
         sys.exit(2)
     except ProviderError as e:
