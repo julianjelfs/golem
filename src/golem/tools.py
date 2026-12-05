@@ -47,9 +47,22 @@ def _check_type(value: Any, schema: dict[str, Any]) -> bool:
 class Tool:
     spec: ToolSpec
     fn: Callable[..., Any]
+    # Changes something (files, processes, the outside world)? Mutating tools ask
+    # for permission by default; read-only ones don't.
+    mutating: bool = False
+    # What permission rule patterns match against, e.g. the path or the command.
+    # Tools without one can only be matched by bare tool-name rules.
+    subject: Callable[[dict[str, Any]], str] | None = None
 
     @classmethod
-    def from_function(cls, fn: Callable[..., Any], name: str | None = None) -> Tool:
+    def from_function(
+        cls,
+        fn: Callable[..., Any],
+        name: str | None = None,
+        *,
+        mutating: bool = False,
+        subject: Callable[[dict[str, Any]], str] | None = None,
+    ) -> Tool:
         hints = get_type_hints(fn)
         properties: dict[str, Any] = {}
         required: list[str] = []
@@ -66,7 +79,7 @@ class Tool:
             "additionalProperties": False,
         }
         description = inspect.getdoc(fn) or ""
-        return cls(ToolSpec(name or fn.__name__, description, schema), fn)
+        return cls(ToolSpec(name or fn.__name__, description, schema), fn, mutating, subject)
 
     def validate(self, args: dict[str, Any]) -> str | None:
         """Return an error message for the model, or None if the arguments are fine."""
@@ -91,11 +104,18 @@ class ToolRegistry:
         self.timeout = timeout
         self.max_output_chars = max_output_chars
 
-    def tool(self, fn: Callable[..., Any] | None = None, *, name: str | None = None):
-        """Decorator: @registry.tool or @registry.tool(name="x")."""
+    def tool(
+        self,
+        fn: Callable[..., Any] | None = None,
+        *,
+        name: str | None = None,
+        mutating: bool = False,
+        subject: Callable[[dict[str, Any]], str] | None = None,
+    ):
+        """Decorator: @registry.tool, or @registry.tool(mutating=True, ...)."""
 
         def register(f: Callable[..., Any]) -> Callable[..., Any]:
-            self.add(Tool.from_function(f, name))
+            self.add(Tool.from_function(f, name, mutating=mutating, subject=subject))
             return f
 
         return register(fn) if fn else register
@@ -104,6 +124,9 @@ class ToolRegistry:
         if tool.spec.name in self._tools:
             raise ValueError(f"Duplicate tool name: {tool.spec.name}")
         self._tools[tool.spec.name] = tool
+
+    def get(self, name: str) -> Tool | None:
+        return self._tools.get(name)
 
     @property
     def specs(self) -> list[ToolSpec]:

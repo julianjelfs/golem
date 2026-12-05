@@ -26,6 +26,7 @@ from golem.conversation import Conversation
 from golem.messages import MessageStop, ToolCall, ToolResult, Usage
 from golem.providers import ProviderError
 from golem.redact import redact
+from golem.ui.approve import TerminalApprover
 from golem.ui.render import TurnRenderer
 from golem.ui.terminal import no_echo
 
@@ -36,6 +37,7 @@ COMMANDS = {
     "/model [id]": "show or change the model",
     "/tools": "show the full output of the last turn's tool calls",
     "/usage": "token totals for this session",
+    "/permissions": "show permission rules, including this session's approvals",
 }
 
 
@@ -61,10 +63,22 @@ def make_prompt_session() -> PromptSession:
 
 
 class Repl:
-    def __init__(self, agent: Agent, console: Console, prompter: Prompter | None = None):
+    def __init__(
+        self,
+        agent: Agent,
+        console: Console,
+        prompter: Prompter | None = None,
+        approval_prompter: Prompter | None = None,
+    ):
         self.agent = agent
         self.console = console
         self.prompter = prompter or make_prompt_session()
+        self._renderer: TurnRenderer | None = None
+        if agent.approver is None:
+            # A separate prompt session, so "y" and "n" don't fill the input history.
+            agent.approver = TerminalApprover(
+                console, approval_prompter or PromptSession(), lambda: self._renderer
+            )
         self.conversation = Conversation()
         self.usage = Usage()
         self.last_tools: list[tuple[ToolCall, ToolResult]] = []
@@ -97,7 +111,7 @@ class Repl:
     async def turn(self, text: str) -> None:
         self.conversation.add_user_text(text)
         loop = asyncio.get_running_loop()
-        renderer = TurnRenderer(self.console)
+        renderer = self._renderer = TurnRenderer(self.console)
         try:
             with no_echo(), renderer:
                 self.current_task = asyncio.create_task(self._drive(renderer))
@@ -117,6 +131,7 @@ class Repl:
             renderer.error(f"Request failed: {e}. Your message is kept; send another to retry.")
         finally:
             self.current_task = None
+            self._renderer = None
             self.last_tools = renderer.tool_results
 
     async def _drive(self, renderer: TurnRenderer) -> None:
@@ -159,6 +174,8 @@ class Repl:
                         style="dim",
                     )
                 )
+            case "/permissions":
+                self.console.print(Text(self.agent.permissions.describe(), style="dim"))
             case _:
                 self.console.print(Text(f"Unknown command {name}; /help lists them.", style="yellow"))
         return True

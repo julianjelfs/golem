@@ -8,6 +8,7 @@ from golem.agent import Agent
 from golem.builtin_tools import register_builtins
 from golem.config import Config
 from golem.credentials import require_api_key
+from golem.permissions import PermissionPolicy
 from golem.providers import AnthropicProvider, OpenAIProvider, RetryingProvider, RetryPolicy
 from golem.providers.base import Provider
 from golem.tools import ToolRegistry
@@ -31,7 +32,16 @@ def build_provider(config: Config) -> Provider:
     return RetryingProvider(inner, policy)
 
 
-def build_agent(config: Config, root: Path) -> Agent:
+def build_policy(config: Config, yolo: bool = False) -> PermissionPolicy:
+    return PermissionPolicy.from_strings(
+        allow=config["permissions.allow"],
+        ask=config["permissions.ask"],
+        deny=config["permissions.deny"],
+        yolo=yolo,
+    )
+
+
+def build_agent(config: Config, root: Path, yolo: bool = False) -> Agent:
     tools = ToolRegistry(
         timeout=config["tools.timeout"],
         max_output_chars=config["tools.max_output_chars"],
@@ -44,4 +54,5 @@ def build_agent(config: Config, root: Path) -> Agent:
         system=SYSTEM_PROMPT,
         max_turns=config["max_turns"],
         max_tokens=config["max_tokens"],
+        permissions=build_policy(config, yolo),
     )

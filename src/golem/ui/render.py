@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from contextlib import contextmanager
+from typing import Any, Iterator
 
 from rich.console import Console, RenderableType
 from rich.live import Live
@@ -18,7 +19,7 @@ from rich.markdown import Markdown
 from rich.spinner import Spinner
 from rich.text import Text
 
-from golem.agent import RunDone, ToolFinished, ToolStarted
+from golem.agent import RunDone, ToolDenied, ToolFinished, ToolStarted
 from golem.messages import (
     MessageStop,
     Retrying,
@@ -81,12 +82,17 @@ class TurnRenderer:
         self.status: str | None = "Thinking"
         self.tool_results: list[tuple[ToolCall, ToolResult]] = []
         self._live: Live | None = None
+        self._announced: set[str] = set()  # tool calls already shown (e.g. when asking permission)
         self._printed_blocks = False
         self._raw_at_line_start = True
 
     # --- lifecycle ---
 
     def __enter__(self) -> TurnRenderer:
+        self._start_live()
+        return self
+
+    def _start_live(self) -> None:
         if self.markdown:
             self._live = Live(
                 self._renderable(),
@@ -97,7 +103,24 @@ class TurnRenderer:
                 redirect_stderr=False,
             )
             self._live.start()
-        return self
+
+    @contextmanager
+    def suspended(self) -> Iterator[None]:
+        """Step aside so something else (a permission prompt) can use the terminal."""
+        self._flush_text()
+        self._stop_live()
+        try:
+            yield
+        finally:
+            self._start_live()
+
+    def announce(self, call: ToolCall) -> None:
+        """Show a tool call, once, however many events mention it."""
+        if call.id in self._announced:
+            return
+        self._announced.add(call.id)
+        self._flush_text()
+        self._line(Text.assemble(("● ", "cyan"), (call.name, "bold"), (f"({_summarise_args(call.input)})", "dim")))
 
     def __exit__(self, *exc: object) -> None:
         self.close()
@@ -106,14 +129,18 @@ class TurnRenderer:
         self._flush_text()
         self.status = None
         if self._live:
-            # Empty the live region first: the text it held has just been printed
+            self._stop_live()
+        elif not self._raw_at_line_start:
+            self.console.file.write("\n")
+            self._raw_at_line_start = True
+
+    def _stop_live(self) -> None:
+        if self._live:
+            # Empty the live region first: the text it held has been printed
             # permanently, and stopping redraws whatever it last showed.
             self._live.update(Text(""), refresh=True)
             self._live.stop()
             self._live = None
-        elif not self._raw_at_line_start:
-            self.console.file.write("\n")
-            self._raw_at_line_start = True
 
     # --- events ---
 
@@ -126,9 +153,11 @@ class TurnRenderer:
                 self._flush_text()
                 self.status = f"Preparing {name}"
             case ToolStarted(call=call):
-                self._flush_text()
-                self._line(Text.assemble(("● ", "cyan"), (call.name, "bold"), (f"({_summarise_args(call.input)})", "dim")))
+                self.announce(call)
                 self.status = f"Running {call.name}"
+            case ToolDenied(call=call, reason=reason):
+                self.announce(call)
+                self._line(Text("  ⎿  " + _summarise_result(reason), style="red"))
             case ToolFinished(call=call, result=result):
                 self.tool_results.append((call, result))
                 style = "red" if result.is_error else "dim"

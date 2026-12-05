@@ -16,6 +16,7 @@ API keys never live in config files. See credentials.py.
 
 from __future__ import annotations
 
+import json
 import os
 import tomllib
 from dataclasses import dataclass
@@ -30,6 +31,7 @@ class Setting:
     help: str
     choices: tuple[str, ...] | None = None
     project: bool = True  # may project config set it?
+    merge: bool = False  # lists: each layer adds to the previous instead of replacing it
 
 
 SCHEMA: dict[str, Setting] = {
@@ -41,6 +43,11 @@ SCHEMA: dict[str, Setting] = {
     "tools.max_output_chars": Setting(int, 20000, "Tool output beyond this is truncated"),
     "retry.max_attempts": Setting(int, 6, "Attempts per request, including the first"),
     "retry.max_total_wait": Setting(float, 300.0, "Most seconds to spend waiting between retries"),
+    "permissions.allow": Setting(
+        list, [], "Rules for tool calls to allow without asking", project=False, merge=True
+    ),
+    "permissions.ask": Setting(list, [], "Rules for tool calls to ask about", merge=True),
+    "permissions.deny": Setting(list, [], "Rules for tool calls to refuse", merge=True),
     "providers.anthropic.base_url": Setting(
         str, "https://api.anthropic.com", "Anthropic API base URL", project=False
     ),
@@ -110,6 +117,23 @@ def _flatten(data: dict[str, Any], prefix: str = "") -> dict[str, Any]:
 
 def _coerce(key: str, value: Any, origin: str) -> Any:
     setting = SCHEMA[key]
+    if setting.type is list:
+        if isinstance(value, str):  # from the environment: a JSON array
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                raise ConfigError(f"{origin}: {key} should be a JSON array of strings")
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise ConfigError(f"{origin}: {key} should be a list of strings")
+        if key.startswith("permissions."):
+            from golem.permissions import Rule, RuleError
+
+            for rule in value:
+                try:
+                    Rule.parse(rule)
+                except RuleError as e:
+                    raise ConfigError(f"{origin}: {key}: {e}") from e
+        return value
     if setting.type is float and isinstance(value, int) and not isinstance(value, bool):
         value = float(value)
     if isinstance(value, str) and setting.type is not str:  # from the environment
@@ -153,8 +177,13 @@ def load_config(
 
     def apply(key: str, value: Any, origin: str) -> None:
         _check_key(key, origin)
-        values[key] = _coerce(key, value, origin)
-        sources[key] = origin
+        value = _coerce(key, value, origin)
+        if SCHEMA[key].merge:
+            values[key] = values[key] + [v for v in value if v not in values[key]]
+            sources[key] = origin if sources[key] == "default" else f"{sources[key]} + {origin}"
+        else:
+            values[key] = value
+            sources[key] = origin
 
     user = user_config_path(env)
     if user.is_file():
@@ -167,8 +196,9 @@ def load_config(
             _check_key(key, str(project))
             if not SCHEMA[key].project:
                 raise ConfigError(
-                    f"{project}: {key} can't be set in project config, because a cloned repo "
-                    "could use it to redirect your API key. Set it in your user config instead."
+                    f"{project}: {key} can't be set in project config: it arrives with whatever "
+                    "repo you cloned, so it may only make things stricter. Set it in your user "
+                    "config instead."
                 )
             apply(key, value, str(project))
 
