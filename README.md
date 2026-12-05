@@ -24,7 +24,8 @@ src/golem/
   redact.py           secret redaction for logs and errors
   app.py              builds an agent from config
   conversation.py     history that survives cancelled turns
-  ui/                 terminal REPL and streaming markdown renderer
+  permissions.py      allow / ask / deny rules and the policy that applies them
+  ui/                 terminal REPL, streaming markdown renderer, approval prompt
   builtin_tools.py    list_dir, glob, grep, read_file (sandboxed to the project)
   fs.py               sandbox, ignore-aware file listing, glob matching
   __main__.py         `golem "prompt"` CLI
@@ -68,6 +69,25 @@ max_attempts = 6
 [providers.anthropic]
 base_url = "https://api.anthropic.com"   # user config only, never project config
 ```
+
+### Permissions
+
+Read-only tools run freely; anything that changes things asks first. Rules refine that:
+
+```toml
+[permissions]
+deny  = ["shell(rm -rf*)", "read_file(.env*)"]
+ask   = ["shell(git push*)"]
+allow = ["shell(git status*)", "shell(uv run pytest*)"]   # user config only
+```
+
+A rule is `tool` or `tool(pattern)`; the pattern matches the command for shell-like
+tools and the project-relative path for file tools. Deny beats ask beats allow, so you
+can allow a tool broadly and still be asked about its dangerous corners. Lists from
+user config, project config and `GOLEM_PERMISSIONS__*` (a JSON array) are combined;
+project config can add `deny` and `ask` rules but not `allow`. When asked, you can
+approve once, for that exact call for the session, or for the tool for the session.
+`--yolo` skips the asking; deny rules still apply. `/permissions` shows what's in force.
 
 The environment variable for a nested key uses double underscores: `GOLEM_TOOLS__TIMEOUT=30`.
 

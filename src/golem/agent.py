@@ -24,6 +24,14 @@ from golem.messages import (
     ToolResult,
     Usage,
 )
+from golem.permissions import (
+    NO_ONE_TO_ASK,
+    Approval,
+    ApproverFn,
+    Decision,
+    PermissionPolicy,
+    declined_message,
+)
 from golem.providers.base import Provider, StreamIncomplete
 from golem.tools import ToolRegistry
 
@@ -52,11 +60,19 @@ class ToolFinished:
 
 
 @dataclass(frozen=True)
+class ToolDenied:
+    """A tool call was refused (by a rule, or by the user) and will not run."""
+
+    call: ToolCall
+    reason: str
+
+
+@dataclass(frozen=True)
 class RunDone:
     result: RunResult
 
 
-AgentEvent = StreamEvent | ToolStarted | ToolFinished | RunDone
+AgentEvent = StreamEvent | ToolStarted | ToolFinished | ToolDenied | RunDone
 
 
 @dataclass
@@ -67,6 +83,10 @@ class Agent:
     system: str | None = None
     max_turns: int = 25
     max_tokens: int = 64000
+    permissions: PermissionPolicy = field(default_factory=PermissionPolicy)
+    # Called for tool calls that need the user's say-so. None means nobody is
+    # there to ask (piped, scripted), so those calls are refused.
+    approver: ApproverFn | None = None
 
     async def run(self, prompt: str | list[Message] | Conversation) -> RunResult:
         async for event in self.stream(prompt):
@@ -120,7 +140,18 @@ class Agent:
 
             results: dict[str, ToolResult] = {}
             try:
-                async with aclosing(self._run_tools(calls)) as tool_events:
+                # Settle every permission question before running anything, so
+                # nobody is asked to approve one call while another is already
+                # changing things.
+                allowed = []
+                for call in calls:
+                    refusal = await self._authorise(call)
+                    if refusal is None:
+                        allowed.append(call)
+                    else:
+                        results[call.id] = ToolResult(call.id, refusal, is_error=True)
+                        yield ToolDenied(call, refusal)
+                async with aclosing(self._run_tools(allowed)) as tool_events:
                     async for event in tool_events:
                         if isinstance(event, ToolFinished):
                             results[event.call.id] = event.result
@@ -137,6 +168,24 @@ class Agent:
                 )
 
         yield RunDone(RunResult(messages, usage, self.max_turns, "max_turns"))
+
+    async def _authorise(self, call: ToolCall) -> str | None:
+        """None if the call may run, otherwise the message to give the model."""
+        tool = self.tools.get(call.name)
+        if tool is None or tool.validate(call.input):
+            return None  # let execute() report the problem; don't ask about a malformed call
+        verdict = self.permissions.check(tool, call.input)
+        if verdict.decision is Decision.ALLOW:
+            return None
+        if verdict.decision is Decision.DENY:
+            return f"Permission denied: {verdict.reason}."
+        if self.approver is None:
+            return NO_ONE_TO_ASK
+        answer = await self.approver(call, tool, verdict)
+        if answer.approval is Approval.DENY:
+            return declined_message(answer.reason)
+        self.permissions.remember(tool, verdict, answer.approval)
+        return None
 
     async def _run_tools(self, calls: list[ToolCall]) -> AsyncIterator[ToolStarted | ToolFinished]:
         """Run calls in parallel, reporting each as it finishes rather than all at the end."""

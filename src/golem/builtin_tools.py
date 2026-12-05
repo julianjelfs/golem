@@ -22,7 +22,11 @@ class FileTools:
 
     def register(self, registry: ToolRegistry) -> None:
         for fn in (self.list_dir, self.glob, self.grep, self.read_file):
-            registry.add(Tool.from_function(fn))
+            registry.add(Tool.from_function(fn, subject=self.path_subject))
+
+    def path_subject(self, args: dict) -> str:
+        """Permission rules match the project-relative path, however the model spelt it."""
+        return self.sandbox.relative(self.sandbox.resolve(args.get("path", ".")))
 
     async def list_dir(self, path: str = ".") -> str:
         """List a directory's entries (directories end with /). Paths are relative to the project root."""

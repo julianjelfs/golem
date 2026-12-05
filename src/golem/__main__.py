@@ -5,7 +5,7 @@
     golem config                      show effective config and where each value came from
     golem auth set|clear <provider>   store or remove an API key in the OS keyring
 
-Shared flags for the first two: --provider, --model, --max-tokens.
+Shared flags for the first two: --provider, --model, --max-tokens, --yolo.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from golem.config import ConfigError, load_config
 from golem.credentials import ENV_VARS, CredentialError, delete_api_key, find_api_key, store_api_key
 from golem.providers import ProviderError
 from golem.redact import configure_logging, redact
+from golem.ui.approve import TerminalApprover
 from golem.ui.render import TurnRenderer
 from golem.ui.repl import Repl
 
@@ -33,12 +34,17 @@ def _err(text: str) -> None:
     print(redact(text), file=sys.stderr, flush=True)
 
 
-async def _one_shot(agent, prompt: str) -> None:
+async def _one_shot(agent, prompt: str, can_ask: bool) -> None:
     out = Console()
     # In a terminal everything goes to one console. Piped, only the model's text
     # goes to stdout, so `golem "..." > answer.md` captures just the answer.
     chrome = out if out.is_terminal else Console(stderr=True)
-    with TurnRenderer(out, chrome) as renderer:
+    renderer = TurnRenderer(out, chrome)
+    if can_ask:
+        from prompt_toolkit import PromptSession
+
+        agent.approver = TerminalApprover(chrome, PromptSession(), lambda: renderer)
+    with renderer:
         async for event in agent.stream(prompt):
             renderer.handle(event)
 
@@ -48,11 +54,14 @@ def _run(args: argparse.Namespace) -> None:
         Path.cwd(),
         flags={"provider": args.provider, "model": args.model, "max_tokens": args.max_tokens},
     )
-    agent = build_agent(config, Path.cwd())
+    agent = build_agent(config, Path.cwd(), yolo=args.yolo)
+    if args.yolo:
+        _err("golem: --yolo: tool calls run without asking (deny rules still apply)")
     if args.prompt is not None:
-        asyncio.run(_one_shot(agent, args.prompt))
+        asyncio.run(_one_shot(agent, args.prompt, can_ask=sys.stdin.isatty()))
     elif not sys.stdin.isatty():
-        asyncio.run(_one_shot(agent, sys.stdin.read()))
+        # stdin is the prompt, so there's no one to ask: calls needing approval are refused.
+        asyncio.run(_one_shot(agent, sys.stdin.read(), can_ask=False))
     else:
         asyncio.run(Repl(agent, Console()).run())
 
@@ -89,6 +98,11 @@ def _prompt_command(argv: list[str]) -> None:
     parser.add_argument("--provider", choices=["anthropic", "openai"])
     parser.add_argument("--model")
     parser.add_argument("--max-tokens", type=int)
+    parser.add_argument(
+        "--yolo",
+        action="store_true",
+        help="run tool calls without asking for permission (deny rules still apply)",
+    )
     _run(parser.parse_args(argv))
 
 
