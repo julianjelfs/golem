@@ -23,7 +23,9 @@ def build_provider(config: Config, meter: Meter | None = None) -> Provider:
     base_url = config[f"providers.{name}.base_url"]
     inner: Provider
     if name == "anthropic":
-        inner = AnthropicProvider(api_key=key, base_url=base_url)
+        inner = AnthropicProvider(
+            api_key=key, base_url=base_url, prompt_caching=config["providers.anthropic.prompt_caching"]
+        )
     else:
         inner = OpenAIProvider(api_key=key, base_url=base_url)
     if meter is not None:

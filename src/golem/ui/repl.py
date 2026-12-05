@@ -27,7 +27,7 @@ from golem.context import SystemPrompt, describe_context
 from golem.conversation import Conversation
 from golem.messages import MessageStop, ToolCall, ToolResult, Usage
 from golem.providers import ProviderError
-from golem.pricing import KINDS, Meter, format_dollars
+from golem.pricing import KINDS, Meter, cache_hit_rate, format_dollars
 from golem.redact import redact
 from golem.ui.approve import TerminalApprover
 from golem.ui.render import TurnRenderer
@@ -201,6 +201,10 @@ class Repl:
         return True
 
 
+def _percent(rate: float | None) -> str:
+    return "-" if rate is None else f"{rate:.0%}"
+
+
 def cost_table(meter: Meter) -> Table | Text:
     """/cost: tokens and dollars by model and kind of token."""
     if not meter.lines:
@@ -212,15 +216,17 @@ def cost_table(meter: Meter) -> Table | Text:
     for kind in KINDS:
         table.add_column(labels[kind], justify="right")
     table.add_column("total", justify="right")
+    table.add_column("cache hits", justify="right")
     for (provider, model), line in sorted(meter.lines.items()):
         u = line.usage
         tokens = {"input": u.input_tokens, "output": u.output_tokens,
                   "cache_read": u.cache_read_tokens, "cache_write": u.cache_write_tokens}
         calls = f"{line.calls}" + (f" ({line.incomplete} incomplete)" if line.incomplete else "")
         cells = [f"{tokens[k]:,}\n{format_dollars(getattr(line.cost, k))}" for k in KINDS]
-        table.add_row(f"{provider}/{model}", calls, *cells, format_dollars(line.cost.total))
+        table.add_row(f"{provider}/{model}", calls, *cells, format_dollars(line.cost.total), _percent(line.cache_hit_rate))
     if len(meter.lines) > 1:
-        table.add_row("total", "", *[""] * len(KINDS), format_dollars(meter.cost.total), style="bold")
+        table.add_row("total", "", *[""] * len(KINDS), format_dollars(meter.cost.total),
+                      _percent(cache_hit_rate(meter.usage)), style="bold")
     return table
 
 

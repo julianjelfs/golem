@@ -164,6 +164,21 @@ class Line:
     usage: Usage = field(default_factory=Usage)
     cost: Cost = field(default_factory=Cost)
 
+    @property
+    def cache_hit_rate(self) -> float | None:
+        """The share of prompt tokens read from the cache."""
+        return cache_hit_rate(self.usage)
+
+
+def cache_hit_rate(usage: Usage) -> float | None:
+    prompt = usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens
+    return usage.cache_read_tokens / prompt if prompt else None
+
+
+# Below this a prompt may simply be too short to cache (the minimum varies by
+# model, up to 4,096 tokens), so no hits is no evidence of a problem.
+CACHEABLE = 4096
+
 
 @dataclass
 class Meter:
@@ -191,7 +206,16 @@ class Meter:
         line.incomplete += 0 if complete else 1
         line.usage += usage
         line.cost += cost
+        self._check_caching(provider, model, line)
         return cost
+
+    def _check_caching(self, provider: str, model: str, line: Line) -> None:
+        """Prompt caching fails silently: the only symptom is cache reads that never come."""
+        u = line.usage
+        prompt = u.input_tokens + u.cache_read_tokens + u.cache_write_tokens
+        if line.calls >= 3 and u.cache_read_tokens == 0 and prompt / line.calls >= CACHEABLE:
+            self._warn(provider, f"{model}#cache", f"{line.calls} calls to {model} and no prompt cache hits yet. "
+                       "Something in the prompt prefix may be changing between requests.")
 
     def _warn(self, provider: str, model: str, message: str) -> None:
         if (provider, model) not in self._warned:
