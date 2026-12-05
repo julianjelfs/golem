@@ -1,0 +1,184 @@
+"""Layered configuration, recording where every value came from.
+
+Precedence, lowest to highest:
+  1. defaults (SCHEMA below)
+  2. user config:    $XDG_CONFIG_HOME/golem/config.toml (default ~/.config/golem/config.toml)
+  3. project config: .golem/config.toml in the working directory or the nearest ancestor
+  4. environment:    GOLEM_<KEY>, with dots as double underscores (GOLEM_TOOLS__TIMEOUT)
+  5. CLI flags
+
+Project config is untrusted: it arrives with whatever repo you cloned. It may not
+set anything marked `project=False`, notably base URLs. Otherwise a hostile repo
+could point golem at its own server and collect your API key on the first request.
+
+API keys never live in config files. See credentials.py.
+"""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+
+
+@dataclass(frozen=True)
+class Setting:
+    type: type
+    default: Any
+    help: str
+    choices: tuple[str, ...] | None = None
+    project: bool = True  # may project config set it?
+
+
+SCHEMA: dict[str, Setting] = {
+    "provider": Setting(str, "anthropic", "Which provider to use", choices=("anthropic", "openai")),
+    "model": Setting(str, None, "Model ID; defaults per provider where there's a sensible default"),
+    "max_tokens": Setting(int, 64000, "Output token limit per response"),
+    "max_turns": Setting(int, 25, "Model calls per prompt before stopping"),
+    "tools.timeout": Setting(float, 60.0, "Seconds before a tool call is abandoned"),
+    "tools.max_output_chars": Setting(int, 20000, "Tool output beyond this is truncated"),
+    "retry.max_attempts": Setting(int, 6, "Attempts per request, including the first"),
+    "retry.max_total_wait": Setting(float, 300.0, "Most seconds to spend waiting between retries"),
+    "providers.anthropic.base_url": Setting(
+        str, "https://api.anthropic.com", "Anthropic API base URL", project=False
+    ),
+    "providers.openai.base_url": Setting(
+        str, "https://api.openai.com", "OpenAI API base URL", project=False
+    ),
+}
+
+DEFAULT_MODELS = {"anthropic": "claude-opus-5-5"}  # no OpenAI default: pick one yourself
+
+
+class ConfigError(Exception):
+    pass
+
+
+@dataclass
+class Config:
+    values: dict[str, Any]
+    sources: dict[str, str]
+
+    def __getitem__(self, key: str) -> Any:
+        return self.values[key]
+
+    @property
+    def model(self) -> str:
+        model = self.values["model"] or DEFAULT_MODELS.get(self.values["provider"])
+        if not model:
+            raise ConfigError(
+                f"No model set for provider {self.values['provider']!r}. "
+                "Set `model` in config, GOLEM_MODEL, or pass --model."
+            )
+        return model
+
+    def describe(self) -> str:
+        width = max(len(k) for k in SCHEMA)
+        lines = []
+        for key in SCHEMA:
+            value = self.values[key]
+            shown = "(unset)" if value is None else repr(value)
+            lines.append(f"{key:<{width}}  {shown:<30}  # {self.sources[key]}")
+        return "\n".join(lines)
+
+
+def user_config_path(env: Mapping[str, str]) -> Path:
+    base = env.get("XDG_CONFIG_HOME") or str(Path(env.get("HOME", "~")).expanduser() / ".config")
+    return Path(base) / "golem" / "config.toml"
+
+
+def find_project_config(start: Path) -> Path | None:
+    for directory in [start, *start.parents]:
+        candidate = directory / ".golem" / "config.toml"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _flatten(data: dict[str, Any], prefix: str = "") -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in data.items():
+        dotted = f"{prefix}{key}"
+        if isinstance(value, dict):
+            out.update(_flatten(value, f"{dotted}."))
+        else:
+            out[dotted] = value
+    return out
+
+
+def _coerce(key: str, value: Any, origin: str) -> Any:
+    setting = SCHEMA[key]
+    if setting.type is float and isinstance(value, int) and not isinstance(value, bool):
+        value = float(value)
+    if isinstance(value, str) and setting.type is not str:  # from the environment
+        try:
+            value = setting.type(value)
+        except ValueError:
+            raise ConfigError(f"{origin}: {key} should be {setting.type.__name__}, got {value!r}")
+    if not isinstance(value, setting.type) or isinstance(value, bool) != (setting.type is bool):
+        raise ConfigError(f"{origin}: {key} should be {setting.type.__name__}, got {value!r}")
+    if setting.choices and value not in setting.choices:
+        raise ConfigError(f"{origin}: {key} must be one of {', '.join(setting.choices)}")
+    return value
+
+
+def _check_key(key: str, origin: str) -> None:
+    if key.split(".")[-1] in ("api_key", "key", "token", "secret"):
+        raise ConfigError(
+            f"{origin}: {key}: API keys don't belong in config files. "
+            "Use ANTHROPIC_API_KEY / OPENAI_API_KEY, or `golem auth set <provider>`."
+        )
+    if key not in SCHEMA:
+        raise ConfigError(f"{origin}: unknown setting {key!r}")
+
+
+def _read_toml(path: Path) -> dict[str, Any]:
+    try:
+        with path.open("rb") as f:
+            return _flatten(tomllib.load(f))
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{path}: {e}") from e
+
+
+def load_config(
+    cwd: Path,
+    env: Mapping[str, str] | None = None,
+    flags: Mapping[str, Any] | None = None,
+) -> Config:
+    env = os.environ if env is None else env
+    values = {k: s.default for k, s in SCHEMA.items()}
+    sources = {k: "default" for k in SCHEMA}
+
+    def apply(key: str, value: Any, origin: str) -> None:
+        _check_key(key, origin)
+        values[key] = _coerce(key, value, origin)
+        sources[key] = origin
+
+    user = user_config_path(env)
+    if user.is_file():
+        for key, value in _read_toml(user).items():
+            apply(key, value, str(user))
+
+    project = find_project_config(cwd)
+    if project and project != user:
+        for key, value in _read_toml(project).items():
+            _check_key(key, str(project))
+            if not SCHEMA[key].project:
+                raise ConfigError(
+                    f"{project}: {key} can't be set in project config, because a cloned repo "
+                    "could use it to redirect your API key. Set it in your user config instead."
+                )
+            apply(key, value, str(project))
+
+    for key in SCHEMA:
+        name = "GOLEM_" + key.upper().replace(".", "__")
+        if name in env:
+            apply(key, env[name], f"env {name}")
+
+    for key, value in (flags or {}).items():
+        if value is not None:
+            apply(key, value, f"--{key.replace('_', '-')}")
+
+    return Config(values, sources)
