@@ -31,6 +31,7 @@ src/golem/
   context.py          system prompt: prompts/system.md + GOLEM.md files + environment
   pricing.py          prices (pricing.toml) -> dollars, metered per call
   sessions.py         saving conversations as they happen; resuming them
+  trace.py            recording raw API traffic, and reading it back
   shell.py            the shell tool, and splitting commands for permission rules
   fs.py               sandbox, ignore-aware file listing, glob matching
   __main__.py         `golem "prompt"` CLI
@@ -105,6 +106,23 @@ while tools were running, resuming gives those calls an error result saying they
 or may not have run. Closing the terminal mid-command cancels it properly, as Ctrl-C
 does. Set `sessions.save = false` to keep nothing.
 
+### Trace
+
+`golem --trace` (or `trace = true`) records every API call to
+`~/.local/share/golem/traces/<session id>.jsonl`: the request body exactly as sent, the
+response status and headers, and each line of the stream with the time it arrived. API
+keys are never written, and anything that looks like one is redacted from bodies.
+Calls that fail, are cancelled or are cut off by a crash are recorded as such.
+
+`golem trace` reads the latest one back: per call, the time to first token, the total
+time, the messages that are new since the previous request (or a warning that the
+history changed, which means a prompt cache miss), and the reply as golem's own parser
+rebuilt it. `golem trace --full N` prints call N in full; `golem trace --raw N` prints its
+response body exactly as received, which is a ready-made test fixture.
+
+Traces are large, as every request carries the whole conversation so far, and they
+hold everything the model saw. They're off by default for both reasons.
+
 ### Cost
 
 Each turn's footer shows what it cost, and the session total; `/cost` breaks it down by
@@ -172,5 +190,5 @@ M1 makes it usable in a terminal, M2 makes it survive long sessions, M3 adds MCP
 
 ## Caveats
 
-- Provider wire fixtures in `tests/test_providers.py` are hand-written from the docs. Swap them for recorded responses once keys are available.
+- Provider wire fixtures in `tests/test_providers.py` and `tests/test_streaming.py` are hand-written from the docs. Swap them for recorded responses (`golem --trace`, then `golem trace --raw N`) once keys are available.
 - The OpenAI adapter targets Chat Completions. OpenAI's newer Responses API is a separate adapter worth writing later, if only for the comparison.

@@ -4,32 +4,39 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
+
 from golem.agent import Agent
 from golem.builtin_tools import register_builtins
 from golem.config import Config
 from golem.context import SystemPrompt, build_system_prompt
-from golem.credentials import require_api_key
 from golem.conversation import Conversation
+from golem.credentials import require_api_key
 from golem.permissions import PermissionPolicy
 from golem.pricing import Meter, MeteredProvider, PriceTable, user_pricing_path
 from golem.providers import AnthropicProvider, OpenAIProvider, RetryingProvider, RetryPolicy
 from golem.providers.base import Provider
-from golem.sessions import SessionInfo, SessionStore, repair_loaded, sessions_dir
+from golem.sessions import SessionInfo, SessionStore, new_id, repair_loaded, sessions_dir
 from golem.tools import ToolRegistry
+from golem.trace import Tracer, TracingTransport, traces_dir
 
 
 
-def build_provider(config: Config, meter: Meter | None = None) -> Provider:
+def build_provider(config: Config, meter: Meter | None = None, tracer: Tracer | None = None) -> Provider:
     name = config["provider"]
     key = require_api_key(name)
     base_url = config[f"providers.{name}.base_url"]
+    client = None
+    if tracer is not None:
+        client = httpx.AsyncClient(timeout=600.0, transport=TracingTransport(httpx.AsyncHTTPTransport(), tracer))
     inner: Provider
     if name == "anthropic":
         inner = AnthropicProvider(
-            api_key=key, base_url=base_url, prompt_caching=config["providers.anthropic.prompt_caching"]
+            api_key=key, base_url=base_url, client=client,
+            prompt_caching=config["providers.anthropic.prompt_caching"],
         )
     else:
-        inner = OpenAIProvider(api_key=key, base_url=base_url)
+        inner = OpenAIProvider(api_key=key, base_url=base_url, client=client)
     if meter is not None:
         inner = MeteredProvider(inner, meter)  # inside the retries, so every attempt counts
     policy = RetryPolicy(
@@ -58,6 +65,7 @@ def build_agent(
     yolo: bool = False,
     prompt: SystemPrompt | None = None,
     meter: Meter | None = None,
+    tracer: Tracer | None = None,
 ) -> Agent:
     tools = ToolRegistry(
         timeout=config["tools.timeout"],
@@ -65,7 +73,7 @@ def build_agent(
     )
     register_builtins(tools, root)
     return Agent(
-        provider=build_provider(config, meter),
+        provider=build_provider(config, meter, tracer),
         model=config.model,
         tools=tools,
         system=(prompt or build_system_prompt(root)).render(),
@@ -97,3 +105,10 @@ def resume_conversation(
     for message in repair_loaded(messages):
         conversation.append(message)
     return conversation, info
+
+
+def build_tracer(conversation: Conversation) -> Tracer:
+    """A trace file named after the session, so the two can be read side by side."""
+    journal = getattr(conversation, "journal", None)
+    name = getattr(journal, "id", None) or new_id()
+    return Tracer(traces_dir() / f"{name}.jsonl")
