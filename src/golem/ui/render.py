@@ -124,13 +124,13 @@ class TurnRenderer:
         self._flush_text()
         self._line(Text.assemble(("● ", "cyan"), (call.name, "bold"), (f"({_summarise_args(call.input)})", "dim")))
 
-    def show_diff(self, diff: str, call_id: str | None = None) -> None:
+    def show_diff(self, diff: str, call_id: str | None = None, lexer: str = "diff") -> None:
         if call_id:
             self._previewed.add(call_id)
         if not self.markdown:
             self.chrome.print(Text(diff))
             return
-        self.chrome.print(Syntax(diff, "diff", theme="ansi_dark", background_color="default"))
+        self.chrome.print(Syntax(diff, lexer, theme="ansi_dark", background_color="default", word_wrap=True))
 
     def __exit__(self, *exc: object) -> None:
         self.close()

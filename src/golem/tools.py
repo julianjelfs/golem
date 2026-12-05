@@ -56,6 +56,14 @@ class Tool:
     # What the call would do, for the permission prompt (e.g. a diff). Raising
     # means the call would fail, so the user isn't asked about it.
     preview: Callable[[dict[str, Any]], str | None] | None = None
+    # How to highlight the preview: a Pygments lexer name.
+    preview_lexer: str = "diff"
+    # Splits a subject into the parts that must each be allowed, e.g. the simple
+    # commands in a shell pipeline. Returning None means "can't tell", so wildcard
+    # allow rules don't apply and the user is asked.
+    parts: Callable[[str], list[str] | None] | None = None
+    # Overrides the registry's timeout, for tools that enforce their own.
+    timeout: float | None = None
 
     @classmethod
     def from_function(
@@ -66,6 +74,7 @@ class Tool:
         mutating: bool = False,
         subject: Callable[[dict[str, Any]], str] | None = None,
         preview: Callable[[dict[str, Any]], str | None] | None = None,
+        **extra: Any,
     ) -> Tool:
         hints = get_type_hints(fn)
         properties: dict[str, Any] = {}
@@ -83,7 +92,7 @@ class Tool:
             "additionalProperties": False,
         }
         description = inspect.getdoc(fn) or ""
-        return cls(ToolSpec(name or fn.__name__, description, schema), fn, mutating, subject, preview)
+        return cls(ToolSpec(name or fn.__name__, description, schema), fn, mutating, subject, preview, **extra)
 
     def validate(self, args: dict[str, Any]) -> str | None:
         """Return an error message for the model, or None if the arguments are fine."""
@@ -168,9 +177,10 @@ class ToolRegistry:
                 coro = tool.fn(**call.input)
             else:
                 coro = asyncio.to_thread(tool.fn, **call.input)
-            output = await asyncio.wait_for(coro, self.timeout)
+            timeout = tool.timeout or self.timeout
+            output = await asyncio.wait_for(coro, timeout)
         except asyncio.TimeoutError:
-            return err(f"Tool timed out after {self.timeout}s")
+            return err(f"Tool timed out after {timeout}s")
         except Exception as e:  # noqa: BLE001 - the model should see every failure
             return err(f"{type(e).__name__}: {e}")
 

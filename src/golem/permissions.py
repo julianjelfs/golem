@@ -18,6 +18,15 @@ The first of these that matches decides:
 
 Ask beats allow so you can allow a tool broadly and still be asked about the
 dangerous corner of it. --yolo turns every "ask" into "allow"; deny still wins.
+
+Compound subjects: `shell(git status*)` must not allow `git status; rm -rf ~`.
+A tool can split its subject into parts (the shell splits on ; && || | &), and
+then a wildcard allow rule applies only if every part matches one. Deny and ask
+rules apply if any part matches. If the tool can't split a subject reliably
+(command substitution, subshells, redirection to files), allow rules don't apply
+to it at all and the user is asked. Deny rules remain best-effort for the same
+reason: `bash -c "$(echo rm) -rf x"` gets past any pattern, so deny is a guard
+rail, not a sandbox.
 """
 
 from __future__ import annotations
@@ -116,16 +125,32 @@ class PermissionPolicy:
         except Exception as e:  # noqa: BLE001 - e.g. a path outside the project
             return Verdict(Decision.DENY, str(e))
 
-        if rule := _first(self.deny, name, subject):
+        # Whole subject plus its parts, for "does anything match" (deny, ask);
+        # parts alone for "does everything match" (allow).
+        parts: list[str | None] | None = [subject]
+        if tool.parts and subject is not None:
+            try:
+                split = tool.parts(subject)
+            except Exception:  # noqa: BLE001
+                split = None
+            parts = list(split) if split is not None else None
+        anything = [subject, *(parts or [])]
+
+        if rule := _first_any(self.deny, name, anything):
             return Verdict(Decision.DENY, f"denied by rule `{rule.text}`", subject)
-        if rule := _first(self.session, name, subject):
+        # Session approvals are exact (escaped) or whole-tool, so the whole subject is safe to match.
+        if _first(self.session, name, subject) or _all_match(self.session, name, parts):
             return Verdict(Decision.ALLOW, "approved earlier this session", subject)
-        if rule := _first(self.ask, name, subject):
+        if rule := _first_any(self.ask, name, anything):
             if self.yolo:
                 return Verdict(Decision.ALLOW, f"--yolo (rule `{rule.text}` would ask)", subject)
             return Verdict(Decision.ASK, f"rule `{rule.text}`", subject)
-        if rule := _first(self.allow, name, subject):
+        if rule := _all_match(self.allow, name, parts):
             return Verdict(Decision.ALLOW, f"allowed by rule `{rule.text}`", subject)
+        if parts is None and _first(self.allow, name, subject):
+            if self.yolo:
+                return Verdict(Decision.ALLOW, "--yolo", subject)
+            return Verdict(Decision.ASK, "too complex for allow rules to vouch for", subject)
         if not tool.mutating:
             return Verdict(Decision.ALLOW, "read-only", subject)
         if self.yolo:
@@ -154,6 +179,20 @@ class PermissionPolicy:
 
 def _first(rules: list[Rule], tool: str, subject: str | None) -> Rule | None:
     return next((r for r in rules if r.matches(tool, subject)), None)
+
+
+def _first_any(rules: list[Rule], tool: str, subjects: list[str | None]) -> Rule | None:
+    return next((r for s in subjects if (r := _first(rules, tool, s))), None)
+
+
+def _all_match(rules: list[Rule], tool: str, parts: list[str | None] | None) -> Rule | None:
+    """A rule that vouches for every part (the first part's, for the reason), or None."""
+    if parts is None:  # can't vouch for the parts; only a rule for the whole tool can
+        return next((r for r in rules if r.pattern is None and fnmatchcase(tool, r.tool)), None)
+    if not parts:
+        return None
+    found = [_first(rules, tool, p) for p in parts]
+    return found[0] if all(found) else None
 
 
 NO_ONE_TO_ASK = (

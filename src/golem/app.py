@@ -16,7 +16,8 @@ from golem.tools import ToolRegistry
 # A placeholder until #9 writes a proper one.
 SYSTEM_PROMPT = (
     "You are a coding assistant working in the user's project. You can search, read and "
-    "edit its files. Read a file before editing it, and keep edits minimal."
+    "edit its files, and run shell commands such as tests and git. Read a file before "
+    "editing it, and keep edits minimal."
 )
 
 
