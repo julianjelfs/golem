@@ -10,6 +10,7 @@ from pathlib import Path
 
 from golem.fs import DEFAULT_IGNORES, Sandbox, glob_match, in_git_repo, is_binary, list_files, run
 from golem.editing import EditError, apply_edit, detect_newline, digest, snippet, unified_diff
+from golem.shell import ShellTool
 from golem.tools import Tool, ToolOutput, ToolRegistry
 
 MAX_GLOB_RESULTS = 200
@@ -282,3 +283,4 @@ def _strip_dot_slash(line: str) -> str:
 
 def register_builtins(registry: ToolRegistry, root: Path) -> None:
     FileTools(root).register(registry)
+    ShellTool(root).register(registry)

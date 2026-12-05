@@ -38,7 +38,7 @@ class TerminalApprover:
             renderer.announce(call)
             with renderer.suspended():
                 if verdict.preview:
-                    renderer.show_diff(redact(verdict.preview), call.id)
+                    renderer.show_diff(redact(verdict.preview), call.id, tool.preview_lexer)
                 return await self._ask(call, tool, verdict)
         if verdict.preview:
             self.console.print(Text(redact(verdict.preview)))

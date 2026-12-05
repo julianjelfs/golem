@@ -77,8 +77,9 @@ class Repl:
         if agent.approver is None:
             # A separate prompt session, so "y" and "n" don't fill the input history.
             agent.approver = TerminalApprover(
-                console, approval_prompter or PromptSession(), lambda: self._renderer
+                console, _Rearming(approval_prompter or PromptSession(), self._rearm_sigint), lambda: self._renderer
             )
+        self._sigint: _on_sigint | None = None
         self.conversation = Conversation()
         self.usage = Usage()
         self.last_tools: list[tuple[ToolCall, ToolResult]] = []
@@ -115,11 +116,12 @@ class Repl:
         try:
             with no_echo(), renderer:
                 self.current_task = asyncio.create_task(self._drive(renderer))
-                sigint = _on_sigint(loop, self.current_task.cancel)
+                self._sigint = _on_sigint(loop, self.current_task.cancel)
                 try:
                     await self.current_task
                 finally:
-                    sigint.remove()
+                    self._sigint.remove()
+                    self._sigint = None
         except asyncio.CancelledError:
             task = asyncio.current_task()
             if task and task.cancelling():
@@ -133,6 +135,10 @@ class Repl:
             self.current_task = None
             self._renderer = None
             self.last_tools = renderer.tool_results
+
+    def _rearm_sigint(self) -> None:
+        if self._sigint:
+            self._sigint.install()
 
     async def _drive(self, renderer: TurnRenderer) -> None:
         async for event in self.agent.stream(self.conversation):
@@ -187,8 +193,13 @@ class _on_sigint:
 
     def __init__(self, loop: asyncio.AbstractEventLoop, callback):
         self.loop = loop
+        self.callback = callback
+        self.installed = False
+        self.install()
+
+    def install(self) -> None:
         try:
-            loop.add_signal_handler(signal.SIGINT, callback)
+            self.loop.add_signal_handler(signal.SIGINT, self.callback)
             self.installed = True
         except (NotImplementedError, RuntimeError):
             self.installed = False
@@ -196,3 +207,22 @@ class _on_sigint:
     def remove(self) -> None:
         if self.installed:
             self.loop.remove_signal_handler(signal.SIGINT)
+
+
+class _Rearming:
+    """A prompter that puts our Ctrl-C handler back afterwards.
+
+    prompt_toolkit installs its own SIGINT handler on the event loop while it
+    prompts, and on the way out removes it: removing ours with it. Without this,
+    Ctrl-C did nothing for the rest of any turn that had asked for permission.
+    """
+
+    def __init__(self, inner: Prompter, rearm):
+        self.inner = inner
+        self.rearm = rearm
+
+    async def prompt_async(self, message: str) -> str:
+        try:
+            return await self.inner.prompt_async(message)
+        finally:
+            self.rearm()

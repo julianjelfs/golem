@@ -206,6 +206,10 @@ class Agent:
                 for task in done:
                     yield ToolFinished(pending.pop(task), task.result())
         finally:
-            # If our consumer walks away (Ctrl-C, an exception), don't leave tools running.
+            # If our consumer walks away (Ctrl-C, an exception), don't leave tools
+            # running, and wait while they clean up (e.g. killing a process tree)
+            # so the turn isn't over until they really have stopped.
             for task in pending:
                 task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)

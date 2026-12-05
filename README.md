@@ -28,6 +28,7 @@ src/golem/
   ui/                 terminal REPL, streaming markdown renderer, approval prompt
   builtin_tools.py    list_dir, glob, grep, read_file, edit_file, write_file (sandboxed)
   editing.py          exact-string edits, diffs, line-ending handling
+  shell.py            the shell tool, and splitting commands for permission rules
   fs.py               sandbox, ignore-aware file listing, glob matching
   __main__.py         `golem "prompt"` CLI
 ```
@@ -89,6 +90,20 @@ user config, project config and `GOLEM_PERMISSIONS__*` (a JSON array) are combin
 project config can add `deny` and `ask` rules but not `allow`. When asked, you can
 approve once, for that exact call for the session, or for the tool for the session.
 `--yolo` skips the asking; deny rules still apply. `/permissions` shows what's in force.
+
+### Shell
+
+`shell` runs `bash -c` in the project root with stdin closed, pagers off and `CI=1`;
+stdout and stderr come back interleaved, with the exit code, keeping the first 4 KB
+and last 12 KB of long output. It always asks unless a rule says otherwise. Ctrl-C or
+the timeout (default 120s, at most 600s) kills the command's whole process tree.
+golem's own API keys aren't passed to it.
+
+Allow rules for the shell must vouch for every command in a line: with
+`allow = ["shell(git status*)"]`, `git status; rm -rf ~` still asks. Lines allow rules
+can't safely judge (`$(...)`, subshells, redirecting into files) always ask. Deny rules
+match any part of a line, but treat them as guard rails, not a sandbox: there are always
+ways to spell a command that a pattern won't spot.
 
 ### Editing
 
