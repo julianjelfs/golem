@@ -1,0 +1,211 @@
+"""Turns agent events into terminal output.
+
+Streaming markdown: re-rendering the whole response on every token is slow and,
+once it's taller than the screen, garbled. Instead, finished blocks (everything
+before the last blank line outside a code fence) are printed permanently, and only
+the block still being written lives in a small redrawn region at the bottom.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+from rich.console import Console, RenderableType
+from rich.live import Live
+from rich.markdown import Markdown
+from rich.spinner import Spinner
+from rich.text import Text
+
+from golem.agent import RunDone, ToolFinished, ToolStarted
+from golem.messages import (
+    MessageStop,
+    Retrying,
+    StopReason,
+    StreamReset,
+    TextDelta,
+    ToolCall,
+    ToolCallStart,
+    ToolResult,
+)
+from golem.redact import redact
+
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def split_markdown(text: str, max_lines: int = 40) -> tuple[str, str]:
+    """Split streamed markdown into (finished blocks, the part still forming).
+
+    The last line is never considered complete, since more may be appended to it.
+    A code block longer than max_lines is split by closing the fence and reopening
+    it in the remainder, so the live region stays small.
+    """
+    lines = text.split("\n")
+    fence: tuple[str, str] | None = None  # (marker, opening line)
+    safe = 0  # the remainder starts at this line
+    for i, line in enumerate(lines[:-1]):
+        m = _FENCE.match(line)
+        if m and fence is None:
+            fence = (m.group(1), line)
+        elif m and fence and m.group(1)[0] == fence[0][0] and len(m.group(1)) >= len(fence[0]) and not m.group(2).strip():
+            fence = None
+        elif fence is None and not line.strip():
+            safe = i + 1
+    if fence is not None and len(lines) - safe > max_lines:
+        marker, opener = fence
+        return "\n".join(lines[:-1]) + "\n" + marker, opener + "\n" + lines[-1]
+    return "\n".join(lines[:safe]).strip("\n"), "\n".join(lines[safe:])
+
+
+def _summarise_args(args: dict[str, Any], limit: int = 100) -> str:
+    parts = [f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in args.items()]
+    text = ", ".join(parts)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _summarise_result(content: str, limit: int = 100) -> str:
+    lines = content.strip().splitlines() or [""]
+    first = lines[0] if len(lines[0]) <= limit else lines[0][: limit - 1] + "…"
+    return first + (f"  (+{len(lines) - 1} lines)" if len(lines) > 1 else "")
+
+
+class TurnRenderer:
+    """Renders one run of the agent. Use as a context manager."""
+
+    def __init__(self, console: Console, chrome: Console | None = None, markdown: bool | None = None):
+        self.console = console
+        self.chrome = chrome or console  # tool calls, notices, footer
+        self.markdown = console.is_terminal if markdown is None else markdown
+        self.pending = ""
+        self.status: str | None = "Thinking"
+        self.tool_results: list[tuple[ToolCall, ToolResult]] = []
+        self._live: Live | None = None
+        self._printed_blocks = False
+        self._raw_at_line_start = True
+
+    # --- lifecycle ---
+
+    def __enter__(self) -> TurnRenderer:
+        if self.markdown:
+            self._live = Live(
+                self._renderable(),
+                console=self.console,
+                transient=True,  # the live region vanishes; permanent output was printed above it
+                refresh_per_second=12,
+                redirect_stdout=False,
+                redirect_stderr=False,
+            )
+            self._live.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._flush_text()
+        self.status = None
+        if self._live:
+            # Empty the live region first: the text it held has just been printed
+            # permanently, and stopping redraws whatever it last showed.
+            self._live.update(Text(""), refresh=True)
+            self._live.stop()
+            self._live = None
+        elif not self._raw_at_line_start:
+            self.console.file.write("\n")
+            self._raw_at_line_start = True
+
+    # --- events ---
+
+    def handle(self, event: object) -> None:
+        match event:
+            case TextDelta(text=text):
+                self.status = None
+                self._add_text(text)
+            case ToolCallStart(name=name):
+                self._flush_text()
+                self.status = f"Preparing {name}"
+            case ToolStarted(call=call):
+                self._flush_text()
+                self._line(Text.assemble(("● ", "cyan"), (call.name, "bold"), (f"({_summarise_args(call.input)})", "dim")))
+                self.status = f"Running {call.name}"
+            case ToolFinished(call=call, result=result):
+                self.tool_results.append((call, result))
+                style = "red" if result.is_error else "dim"
+                self._line(Text("  ⎿  " + redact(_summarise_result(result.content)), style=style))
+                self.status = "Thinking"
+            case StreamReset():
+                # The beauty of the live region: unfinished text can simply vanish.
+                self.pending = ""
+                self._line(Text("[connection lost; restarting this response]", style="yellow"))
+            case Retrying(attempt=attempt, delay=delay, error=error):
+                self._line(Text(f"[attempt {attempt} failed: {type(error).__name__}; retrying in {delay:.1f}s]", style="dim yellow"))
+                self.status = "Waiting to retry"
+            case MessageStop():
+                self._flush_text()
+            case RunDone(result=result):
+                self._flush_text()
+                self.status = None
+                u = result.usage
+                parts = [f"{result.turns} model call{'s' if result.turns != 1 else ''}", f"{u.input_tokens:,} in", f"{u.output_tokens:,} out"]
+                if u.cache_read_tokens:
+                    parts.append(f"{u.cache_read_tokens:,} cached")
+                if result.stop_reason not in (StopReason.END_TURN,):
+                    parts.append(f"stopped: {getattr(result.stop_reason, 'value', result.stop_reason)}")
+                self._line(Text(" · ".join(parts), style="dim"))
+        self._refresh()
+
+    def cancelled(self) -> None:
+        self._flush_text()
+        self.status = None
+        self._line(Text("[cancelled]", style="yellow"))
+
+    def error(self, message: str) -> None:
+        self._flush_text()
+        self.status = None
+        self._line(Text(redact(message), style="red"))
+
+    # --- internals ---
+
+    def _add_text(self, text: str) -> None:
+        if not self.markdown:
+            self.console.file.write(text)
+            self.console.file.flush()
+            self._raw_at_line_start = text.endswith("\n")
+            return
+        self.pending += text
+        done, self.pending = split_markdown(self.pending, max_lines=max(10, self.console.height - 8))
+        if done:
+            self._print_block(done)
+
+    def _flush_text(self) -> None:
+        if self.markdown and self.pending.strip():
+            self._print_block(self.pending)
+        self.pending = ""
+        if not self.markdown and not self._raw_at_line_start:
+            self.console.file.write("\n")
+            self._raw_at_line_start = True
+
+    def _print_block(self, text: str) -> None:
+        if self._printed_blocks:
+            self.console.print()
+        self.console.print(Markdown(text))
+        self._printed_blocks = True
+
+    def _line(self, text: Text) -> None:
+        if not self.markdown and not self._raw_at_line_start:
+            self.console.file.write("\n")
+            self._raw_at_line_start = True
+        self.chrome.print(text)
+        self._printed_blocks = False  # tool lines separate text blocks already
+
+    def _renderable(self) -> RenderableType:
+        if self.pending:
+            return Markdown(self.pending)
+        if self.status:
+            return Spinner("dots", Text(self.status, style="dim"))
+        return Text("")
+
+    def _refresh(self) -> None:
+        if self._live:
+            self._live.update(self._renderable())

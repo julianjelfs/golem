@@ -23,6 +23,8 @@ src/golem/
   credentials.py      API keys: environment, then OS keyring
   redact.py           secret redaction for logs and errors
   app.py              builds an agent from config
+  conversation.py     history that survives cancelled turns
+  ui/                 terminal REPL and streaming markdown renderer
   builtin_tools.py    list_dir, read_file (sandboxed to cwd)
   __main__.py         `golem "prompt"` CLI
 ```
@@ -33,9 +35,17 @@ src/golem/
 uv sync                                  # add --extra keyring for OS keyring support
 uv run pytest
 export ANTHROPIC_API_KEY=...             # or OPENAI_API_KEY, or `golem auth set anthropic`
-uv run golem "What's in this directory?"
+uv run golem                             # interactive session
+uv run golem "What's in this directory?" # one-shot; or pipe the prompt in
 uv run golem config                      # effective settings and where each came from
 ```
+
+## In the REPL
+
+Enter sends; Esc then Enter adds a newline. Ctrl-C cancels the running turn (the
+conversation carries on, and the model is told it was interrupted); Ctrl-D exits.
+`/help` lists commands: `/clear`, `/model`, `/tools` (full output of the last
+turn's tool calls), `/usage`.
 
 ## Configuration
 

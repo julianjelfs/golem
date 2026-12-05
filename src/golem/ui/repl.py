@@ -1,0 +1,180 @@
+"""The interactive session.
+
+Enter sends; Esc then Enter (or Alt-Enter) adds a newline; pasting multi-line
+text works as you'd hope. Ctrl-C cancels the running turn (or clears the input
+line), Ctrl-D exits.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import signal
+from pathlib import Path
+from typing import Protocol
+
+import httpx
+from prompt_toolkit import PromptSession
+from prompt_toolkit.history import FileHistory
+from prompt_toolkit.key_binding import KeyBindings
+from rich.console import Console
+from rich.rule import Rule
+from rich.text import Text
+
+from golem.agent import Agent
+from golem.conversation import Conversation
+from golem.messages import MessageStop, ToolCall, ToolResult, Usage
+from golem.providers import ProviderError
+from golem.redact import redact
+from golem.ui.render import TurnRenderer
+from golem.ui.terminal import no_echo
+
+COMMANDS = {
+    "/help": "show this",
+    "/exit": "leave (or Ctrl-D)",
+    "/clear": "start a new conversation",
+    "/model [id]": "show or change the model",
+    "/tools": "show the full output of the last turn's tool calls",
+    "/usage": "token totals for this session",
+}
+
+
+class Prompter(Protocol):
+    async def prompt_async(self, message: str) -> str: ...
+
+
+def history_path() -> Path:
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    path = Path(base) / "golem" / "history"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def make_prompt_session() -> PromptSession:
+    bindings = KeyBindings()
+
+    @bindings.add("escape", "enter")
+    def _newline(event) -> None:
+        event.current_buffer.insert_text("\n")
+
+    return PromptSession(history=FileHistory(str(history_path())), key_bindings=bindings)
+
+
+class Repl:
+    def __init__(self, agent: Agent, console: Console, prompter: Prompter | None = None):
+        self.agent = agent
+        self.console = console
+        self.prompter = prompter or make_prompt_session()
+        self.conversation = Conversation()
+        self.usage = Usage()
+        self.last_tools: list[tuple[ToolCall, ToolResult]] = []
+        self.current_task: asyncio.Task | None = None
+
+    async def run(self) -> None:
+        self.console.print(
+            Text.assemble(
+                ("golem", "bold"),
+                (f" · {self.agent.provider.name} · {self.agent.model}\n", "dim"),
+                ("Enter sends, Esc-Enter for a newline, Ctrl-C cancels, Ctrl-D exits, /help for more", "dim"),
+            )
+        )
+        while True:
+            try:
+                line = await self.prompter.prompt_async("› ")
+            except KeyboardInterrupt:
+                continue  # clears the line, as in a shell
+            except EOFError:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("/"):
+                if not self.command(line):
+                    break
+                continue
+            await self.turn(line)
+
+    async def turn(self, text: str) -> None:
+        self.conversation.add_user_text(text)
+        loop = asyncio.get_running_loop()
+        renderer = TurnRenderer(self.console)
+        try:
+            with no_echo(), renderer:
+                self.current_task = asyncio.create_task(self._drive(renderer))
+                sigint = _on_sigint(loop, self.current_task.cancel)
+                try:
+                    await self.current_task
+                finally:
+                    sigint.remove()
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if task and task.cancelling():
+                raise  # we're being cancelled ourselves, not just the turn
+            self.conversation.repair()
+            renderer.cancelled()
+        except (ProviderError, httpx.TransportError) as e:
+            self.conversation.repair(note=None)
+            renderer.error(f"Request failed: {e}. Your message is kept; send another to retry.")
+        finally:
+            self.current_task = None
+            self.last_tools = renderer.tool_results
+
+    async def _drive(self, renderer: TurnRenderer) -> None:
+        async for event in self.agent.stream(self.conversation):
+            if isinstance(event, MessageStop):
+                # Counted per response, so cancelled turns still count what was spent.
+                self.usage += event.response.usage
+            renderer.handle(event)
+
+    def command(self, line: str) -> bool:
+        """Run a slash command. Returns False to exit."""
+        name, _, arg = line.partition(" ")
+        arg = arg.strip()
+        match name:
+            case "/exit" | "/quit":
+                return False
+            case "/help":
+                for cmd, desc in COMMANDS.items():
+                    self.console.print(Text.assemble((f"{cmd:<14}", "bold"), (desc, "dim")))
+            case "/clear":
+                self.conversation = Conversation()
+                self.last_tools = []
+                self.console.print(Text("New conversation.", style="dim"))
+            case "/model":
+                if arg:
+                    self.agent.model = arg
+                self.console.print(Text(f"Model: {self.agent.model}", style="dim"))
+            case "/tools":
+                if not self.last_tools:
+                    self.console.print(Text("No tool calls in the last turn.", style="dim"))
+                for call, result in self.last_tools:
+                    self.console.print(Rule(f"{call.name} {call.input}", align="left", style="dim"))
+                    self.console.print(Text(redact(result.content), style="red" if result.is_error else ""))
+            case "/usage":
+                u = self.usage
+                self.console.print(
+                    Text(
+                        f"{u.input_tokens:,} in · {u.output_tokens:,} out · "
+                        f"{u.cache_read_tokens:,} cache read · {u.cache_write_tokens:,} cache write",
+                        style="dim",
+                    )
+                )
+            case _:
+                self.console.print(Text(f"Unknown command {name}; /help lists them.", style="yellow"))
+        return True
+
+
+class _on_sigint:
+    """Route Ctrl-C to `callback` while a turn runs. Unix only; on Windows Ctrl-C ends the session."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, callback):
+        self.loop = loop
+        try:
+            loop.add_signal_handler(signal.SIGINT, callback)
+            self.installed = True
+        except (NotImplementedError, RuntimeError):
+            self.installed = False
+
+    def remove(self) -> None:
+        if self.installed:
+            self.loop.remove_signal_handler(signal.SIGINT)
