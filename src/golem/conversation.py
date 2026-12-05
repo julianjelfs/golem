@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Protocol
 
 from golem.messages import Message, Text, ToolResult
 
@@ -10,9 +11,29 @@ CANCELLED_TOOL = "Cancelled by the user before this tool finished."
 INTERRUPTED_NOTE = "[The user interrupted your previous response.]"
 
 
+class Journal(Protocol):
+    """Somewhere to record changes as they happen (see golem.sessions)."""
+
+    def append(self, message: Message) -> None: ...
+    def replace_last(self, message: Message) -> None: ...
+
+
 @dataclass
 class Conversation:
     messages: list[Message] = field(default_factory=list)
+    journal: Journal | None = field(default=None, repr=False, compare=False)
+
+    # Every change goes through these two, so a journal sees all of them.
+
+    def append(self, message: Message) -> None:
+        self.messages.append(message)
+        if self.journal:
+            self.journal.append(message)
+
+    def replace_last(self, message: Message) -> None:
+        self.messages[-1] = message
+        if self.journal:
+            self.journal.replace_last(message)
 
     def add_user_text(self, text: str) -> None:
         # Both APIs want alternating roles. If the last message is already from
@@ -20,9 +41,9 @@ class Conversation:
         # Replace rather than mutate: earlier Requests may hold the old message.
         if self.messages and self.messages[-1].role == "user":
             last = self.messages[-1]
-            self.messages[-1] = Message("user", [*last.content, Text(text)])
+            self.replace_last(Message("user", [*last.content, Text(text)]))
         else:
-            self.messages.append(Message.user(text))
+            self.append(Message.user(text))
 
     def repair(self, note: str | None = INTERRUPTED_NOTE) -> None:
         """Make the history valid again after a turn ended abnormally.
@@ -36,6 +57,6 @@ class Conversation:
         last = self.messages[-1]
         if last.role == "assistant" and last.tool_calls:
             content: list = [ToolResult(c.id, CANCELLED_TOOL, is_error=True) for c in last.tool_calls]
-            self.messages.append(Message("user", content + ([Text(note)] if note else [])))
+            self.append(Message("user", content + ([Text(note)] if note else [])))
         elif last.role == "user" and note:
-            self.messages[-1] = Message("user", [*last.content, Text(note)])
+            self.replace_last(Message("user", [*last.content, Text(note)]))

@@ -30,6 +30,7 @@ src/golem/
   editing.py          exact-string edits, diffs, line-ending handling
   context.py          system prompt: prompts/system.md + GOLEM.md files + environment
   pricing.py          prices (pricing.toml) -> dollars, metered per call
+  sessions.py         saving conversations as they happen; resuming them
   shell.py            the shell tool, and splitting commands for permission rules
   fs.py               sandbox, ignore-aware file listing, glob matching
   __main__.py         `golem "prompt"` CLI
@@ -92,6 +93,17 @@ user config, project config and `GOLEM_PERMISSIONS__*` (a JSON array) are combin
 project config can add `deny` and `ask` rules but not `allow`. When asked, you can
 approve once, for that exact call for the session, or for the tool for the session.
 `--yolo` skips the asking; deny rules still apply. `/permissions` shows what's in force.
+
+### Sessions
+
+Every conversation is saved as it happens to `~/.local/share/golem/sessions/<id>.jsonl`
+(append-only JSON Lines, private to you), so closing the terminal or a crash loses at
+most the turn in progress. `golem --resume` carries on with the latest session in this
+directory, `golem --resume <id>` with a particular one (`golem --resume latest "prompt"`
+to resume and ask in one go), and `golem sessions [--all]` lists them. If golem died
+while tools were running, resuming gives those calls an error result saying they may
+or may not have run. Closing the terminal mid-command cancels it properly, as Ctrl-C
+does. Set `sessions.save = false` to keep nothing.
 
 ### Cost
 

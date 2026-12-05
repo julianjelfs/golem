@@ -11,7 +11,7 @@ import asyncio
 import os
 import signal
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Protocol
 
 import httpx
 from prompt_toolkit import PromptSession
@@ -25,6 +25,7 @@ from rich.text import Text
 from golem.agent import Agent
 from golem.context import SystemPrompt, describe_context
 from golem.conversation import Conversation
+from golem.sessions import Journal, SessionInfo
 from golem.messages import MessageStop, ToolCall, ToolResult, Usage
 from golem.providers import ProviderError
 from golem.pricing import KINDS, Meter, cache_hit_rate, format_dollars
@@ -75,8 +76,13 @@ class Repl:
         approval_prompter: Prompter | None = None,
         prompt: SystemPrompt | None = None,
         meter: Meter | None = None,
+        conversation: Conversation | None = None,
+        new_conversation: Callable[[], Conversation] = Conversation,
+        resumed: SessionInfo | None = None,
     ):
         self.prompt = prompt
+        self.new_conversation = new_conversation
+        self.resumed = resumed
         self.meter = meter
         self.agent = agent
         self.console = console
@@ -88,7 +94,7 @@ class Repl:
                 console, _Rearming(approval_prompter or PromptSession(), self._rearm_sigint), lambda: self._renderer
             )
         self._sigint: _on_sigint | None = None
-        self.conversation = Conversation()
+        self.conversation = conversation if conversation is not None else new_conversation()
         self.usage = Usage()
         self.last_tools: list[tuple[ToolCall, ToolResult]] = []
         self.current_task: asyncio.Task | None = None
@@ -101,6 +107,39 @@ class Repl:
                 ("Enter sends, Esc-Enter for a newline, Ctrl-C cancels, Ctrl-D exits, /help for more", "dim"),
             )
         )
+        if self.resumed:
+            self._show_resumed(self.resumed)
+        try:
+            await self._loop()
+        finally:
+            self._say_how_to_resume()
+
+    def _show_resumed(self, info: SessionInfo) -> None:
+        """Enough of where we left off to pick up the thread."""
+        self.console.print(Text(f"Resumed session {info.id}, started {info.created[:16].replace('T', ' ')}.", style="dim"))
+        if Path(info.cwd) != Path.cwd().resolve():
+            self.console.print(Text(f"It was started in {info.cwd}; tools now work in {Path.cwd()}.", style="yellow"))
+        # The last thing you typed: not tool results, or notes golem added to them.
+        last_user = next((m for m in reversed(self.conversation.messages)
+                          if m.role == "user" and m.text.strip() and not any(isinstance(b, ToolResult) for b in m.content)),
+                         None)
+        last_reply = next((m for m in reversed(self.conversation.messages) if m.role == "assistant" and m.text.strip()), None)
+        for label, message in (("you", last_user), ("golem", last_reply)):
+            if message:
+                lines = message.text.strip().splitlines()
+                shown = "\n".join(lines[:6]) + ("\n…" if len(lines) > 6 else "")
+                self.console.print(Text.assemble((f"{label}: ", "bold dim"), (redact(shown), "dim")))
+        self.console.print()
+
+    def _say_how_to_resume(self) -> None:
+        journal = self.conversation.journal
+        if isinstance(journal, Journal) and not journal.failed and journal.path.exists():
+            try:
+                self.console.print(Text(f"Session saved: golem --resume {journal.id}", style="dim"))
+            except OSError:
+                pass  # the terminal has gone (we were hung up on): nobody to tell
+
+    async def _loop(self) -> None:
         while True:
             try:
                 line = await self.prompter.prompt_async("› ")
@@ -131,10 +170,10 @@ class Repl:
                     self._sigint.remove()
                     self._sigint = None
         except asyncio.CancelledError:
+            self.conversation.repair()  # saved, so a resumed session knows it was cut short
             task = asyncio.current_task()
             if task and task.cancelling():
-                raise  # we're being cancelled ourselves, not just the turn
-            self.conversation.repair()
+                raise  # we're being cancelled ourselves (e.g. the terminal closed), not just the turn
             renderer.cancelled()
         except (ProviderError, httpx.TransportError) as e:
             self.conversation.repair(note=None)
@@ -166,7 +205,8 @@ class Repl:
                 for cmd, desc in COMMANDS.items():
                     self.console.print(Text.assemble((f"{cmd:<14}", "bold"), (desc, "dim")))
             case "/clear":
-                self.conversation = Conversation()
+                self._say_how_to_resume()
+                self.conversation = self.new_conversation()
                 self.agent.tools.reset()  # e.g. which files the model has read
                 self.last_tools = []
                 self.console.print(Text("New conversation.", style="dim"))

@@ -129,7 +129,7 @@ class Agent:
                 raise StreamIncomplete(self.provider.name, "stream ended without MessageStop")
 
             usage += response.usage
-            messages.append(response.message)
+            conversation.append(response.message)
 
             calls = response.message.tool_calls
             # Check the stop reason before running anything: a call cut off by
@@ -160,7 +160,7 @@ class Agent:
                 # Every result goes back in a single user message, in call order.
                 # In `finally` so a cancelled turn still records what completed:
                 # if a tool wrote a file before the cancel, the model should know.
-                messages.append(
+                conversation.append(
                     Message(
                         "user",
                         [results.get(c.id) or ToolResult(c.id, CANCELLED_TOOL, is_error=True) for c in calls],
