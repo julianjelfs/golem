@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import time
+from email.utils import parsedate_to_datetime
 from typing import AsyncIterator, Protocol
 
 import httpx
@@ -23,17 +25,29 @@ from golem.messages import (
 class ProviderError(Exception):
     """A failed call to a provider, with enough detail to decide whether to retry."""
 
-    def __init__(self, provider: str, status: int, body: str, retry_after: float | None = None):
+    def __init__(
+        self,
+        provider: str,
+        status: int,
+        body: str,
+        retry_after: float | None = None,
+        should_retry: bool | None = None,
+    ):
         super().__init__(f"{provider} returned {status}: {body[:500]}")
         self.provider = provider
         self.status = status
         self.body = body
         self.retry_after = retry_after
+        self.should_retry = should_retry
 
     @property
     def retryable(self) -> bool:
-        # 429 = rate limited, 529 = Anthropic overloaded, 5xx = their problem.
-        return self.status == 429 or self.status >= 500
+        # The server can say explicitly (x-should-retry); when it does, believe it.
+        if self.should_retry is not None:
+            return self.should_retry
+        # 408 timeout, 409 conflict (often transient), 429 rate limited,
+        # 529 Anthropic overloaded, other 5xx their problem.
+        return self.status in (408, 409, 429) or self.status >= 500
 
 
 class StreamIncomplete(ProviderError):
@@ -80,13 +94,23 @@ async def events_from_response(response: Response) -> AsyncIterator[StreamEvent]
     yield MessageStop(response)
 
 
-def parse_retry_after(value: str | None) -> float | None:
+def parse_retry_after(value: str | None, now: float | None = None) -> float | None:
+    """Seconds to wait, from a retry-after header: either seconds or an HTTP date."""
     if value is None:
         return None
     try:
-        return float(value)
+        return max(0.0, float(value))
     except ValueError:
-        return None  # Could be an HTTP date; the retries issue (#2) handles that.
+        pass
+    try:
+        when = parsedate_to_datetime(value).timestamp()
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, when - (time.time() if now is None else now))
+
+
+def _should_retry(value: str | None) -> bool | None:
+    return {"true": True, "false": False}.get((value or "").strip().lower())
 
 
 async def raise_for_status(provider: str, resp: httpx.Response) -> None:
@@ -94,7 +118,11 @@ async def raise_for_status(provider: str, resp: httpx.Response) -> None:
         return
     await resp.aread()
     raise ProviderError(
-        provider, resp.status_code, resp.text, parse_retry_after(resp.headers.get("retry-after"))
+        provider,
+        resp.status_code,
+        resp.text,
+        retry_after=parse_retry_after(resp.headers.get("retry-after")),
+        should_retry=_should_retry(resp.headers.get("x-should-retry")),
     )
 
 

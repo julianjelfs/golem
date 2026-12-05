@@ -172,4 +172,25 @@ class MessageStop:
     response: Response
 
 
-StreamEvent = TextDelta | ToolCallStart | ToolCallDelta | BlockStop | MessageStop
+@dataclass(frozen=True)
+class Retrying:
+    """A request failed and will be retried after `delay` seconds."""
+
+    attempt: int  # the attempt that failed, from 1
+    delay: float
+    error: Exception
+
+
+@dataclass(frozen=True)
+class StreamReset:
+    """The stream failed after emitting events and is being retried from scratch.
+
+    Discard anything shown since the last MessageStop: it will be sent again.
+    """
+
+    error: Exception
+
+
+StreamEvent = (
+    TextDelta | ToolCallStart | ToolCallDelta | BlockStop | MessageStop | Retrying | StreamReset
+)

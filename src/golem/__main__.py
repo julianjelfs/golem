@@ -10,8 +10,8 @@ from pathlib import Path
 
 from golem.agent import Agent, RunDone, ToolFinished, ToolStarted
 from golem.builtin_tools import register_builtins
-from golem.messages import TextDelta, ToolCallStart
-from golem.providers import AnthropicProvider, OpenAIProvider
+from golem.messages import Retrying, StreamReset, TextDelta, ToolCallStart
+from golem.providers import AnthropicProvider, OpenAIProvider, RetryingProvider
 from golem.tools import ToolRegistry
 
 # No OpenAI default: pick a current model yourself with --model.
@@ -28,7 +28,8 @@ async def _run(args: argparse.Namespace) -> None:
     model = args.model or DEFAULT_MODELS.get(args.provider)
     if not model:
         sys.exit(f"--model is required for {args.provider}")
-    provider = AnthropicProvider() if args.provider == "anthropic" else OpenAIProvider()
+    inner = AnthropicProvider() if args.provider == "anthropic" else OpenAIProvider()
+    provider = RetryingProvider(inner)
     tools = ToolRegistry()
     register_builtins(tools, Path.cwd())
     agent = Agent(
@@ -45,6 +46,14 @@ async def _run(args: argparse.Namespace) -> None:
                 sys.stdout.write(text)
                 sys.stdout.flush()
                 at_line_start = text.endswith("\n")
+            case StreamReset():
+                # A terminal can't un-print, so mark the break; the retry resends it all.
+                if not at_line_start:
+                    print()
+                _err(f"{RED}[connection lost; restarting this response]{RESET}")
+                at_line_start = True
+            case Retrying(attempt=attempt, delay=delay, error=error):
+                _err(f"{DIM}[attempt {attempt} failed: {type(error).__name__}; retrying in {delay:.1f}s]{RESET}")
             case ToolCallStart():
                 if not at_line_start:
                     print()
