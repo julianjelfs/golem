@@ -25,7 +25,8 @@ src/golem/
   app.py              builds an agent from config
   conversation.py     history that survives cancelled turns
   ui/                 terminal REPL and streaming markdown renderer
-  builtin_tools.py    list_dir, read_file (sandboxed to cwd)
+  builtin_tools.py    list_dir, glob, grep, read_file (sandboxed to the project)
+  fs.py               sandbox, ignore-aware file listing, glob matching
   __main__.py         `golem "prompt"` CLI
 ```
 
