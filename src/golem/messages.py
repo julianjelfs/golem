@@ -1,0 +1,130 @@
+"""Provider-neutral message model.
+
+Everything else in golem speaks these types. Each provider adapter translates
+to and from its own wire format at the edge, and nowhere else.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Literal
+
+Role = Literal["user", "assistant"]
+
+
+@dataclass(frozen=True)
+class Text:
+    text: str
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """The model asking us to run a tool."""
+
+    id: str
+    name: str
+    input: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    """Our answer to a ToolCall. Errors go back to the model, not up the stack."""
+
+    tool_call_id: str
+    content: str
+    is_error: bool = False
+
+
+@dataclass(frozen=True)
+class Opaque:
+    """A provider-specific block we don't interpret but must preserve.
+
+    Anthropic's thinking blocks are the main example: they have to be sent back
+    unchanged on the next request, but they mean nothing to any other provider.
+    The adapter that produced it passes it back verbatim; other adapters drop it.
+    """
+
+    provider: str
+    data: dict[str, Any]
+
+
+Block = Text | ToolCall | ToolResult | Opaque
+
+
+@dataclass
+class Message:
+    role: Role
+    content: list[Block]
+
+    @classmethod
+    def user(cls, text: str) -> Message:
+        return cls("user", [Text(text)])
+
+    @classmethod
+    def assistant(cls, text: str) -> Message:
+        return cls("assistant", [Text(text)])
+
+    @property
+    def text(self) -> str:
+        return "".join(b.text for b in self.content if isinstance(b, Text))
+
+    @property
+    def tool_calls(self) -> list[ToolCall]:
+        return [b for b in self.content if isinstance(b, ToolCall)]
+
+
+class StopReason(str, Enum):
+    END_TURN = "end_turn"
+    TOOL_USE = "tool_use"
+    MAX_TOKENS = "max_tokens"
+    REFUSAL = "refusal"
+    OTHER = "other"
+
+
+@dataclass
+class Usage:
+    """Token counts, normalised to one meaning across providers.
+
+    input_tokens excludes cached tokens. Anthropic reports it that way already;
+    OpenAI includes cached tokens in prompt_tokens, so its adapter subtracts them.
+    Get this wrong and the cost tracker will be wrong too.
+    """
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+
+    def __add__(self, other: Usage) -> Usage:
+        return Usage(
+            self.input_tokens + other.input_tokens,
+            self.output_tokens + other.output_tokens,
+            self.cache_read_tokens + other.cache_read_tokens,
+            self.cache_write_tokens + other.cache_write_tokens,
+        )
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+
+
+@dataclass
+class Request:
+    model: str
+    messages: list[Message]
+    system: str | None = None
+    tools: list[ToolSpec] = field(default_factory=list)
+    max_tokens: int = 16000
+
+
+@dataclass
+class Response:
+    message: Message
+    stop_reason: StopReason
+    usage: Usage
+    model: str
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)

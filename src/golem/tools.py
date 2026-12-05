@@ -1,0 +1,140 @@
+"""Tool registry: plain Python functions in, JSON Schema out, errors back to the model."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import types
+from dataclasses import dataclass
+from typing import Any, Callable, Union, get_args, get_origin, get_type_hints
+
+from golem.messages import ToolCall, ToolResult, ToolSpec
+
+_JSON_TYPES: dict[type, str] = {str: "string", int: "integer", float: "number", bool: "boolean"}
+
+
+def _schema_for(annotation: Any) -> dict[str, Any]:
+    origin = get_origin(annotation)
+    if origin in (Union, types.UnionType):
+        # Optional[X] -> X; the parameter's default already makes it optional.
+        args = [a for a in get_args(annotation) if a is not type(None)]
+        if len(args) == 1:
+            return _schema_for(args[0])
+    if origin is list:
+        (item,) = get_args(annotation) or (str,)
+        return {"type": "array", "items": _schema_for(item)}
+    if annotation in _JSON_TYPES:
+        return {"type": _JSON_TYPES[annotation]}
+    raise TypeError(f"Unsupported tool parameter type: {annotation!r}")
+
+
+def _check_type(value: Any, schema: dict[str, Any]) -> bool:
+    match schema["type"]:
+        case "string":
+            return isinstance(value, str)
+        case "integer":
+            return isinstance(value, int) and not isinstance(value, bool)
+        case "number":
+            return isinstance(value, (int, float)) and not isinstance(value, bool)
+        case "boolean":
+            return isinstance(value, bool)
+        case "array":
+            return isinstance(value, list) and all(_check_type(v, schema["items"]) for v in value)
+    return True
+
+
+@dataclass
+class Tool:
+    spec: ToolSpec
+    fn: Callable[..., Any]
+
+    @classmethod
+    def from_function(cls, fn: Callable[..., Any], name: str | None = None) -> Tool:
+        hints = get_type_hints(fn)
+        properties: dict[str, Any] = {}
+        required: list[str] = []
+        for pname, param in inspect.signature(fn).parameters.items():
+            if pname not in hints:
+                raise TypeError(f"{fn.__name__}: parameter {pname!r} needs a type hint")
+            properties[pname] = _schema_for(hints[pname])
+            if param.default is inspect.Parameter.empty:
+                required.append(pname)
+        schema = {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": False,
+        }
+        description = inspect.getdoc(fn) or ""
+        return cls(ToolSpec(name or fn.__name__, description, schema), fn)
+
+    def validate(self, args: dict[str, Any]) -> str | None:
+        """Return an error message for the model, or None if the arguments are fine."""
+        if "__invalid_json__" in args:
+            return f"Arguments were not valid JSON: {args['__invalid_json__'][:200]}"
+        props = self.spec.input_schema["properties"]
+        missing = [p for p in self.spec.input_schema["required"] if p not in args]
+        if missing:
+            return f"Missing required arguments: {', '.join(missing)}"
+        unknown = [k for k in args if k not in props]
+        if unknown:
+            return f"Unknown arguments: {', '.join(unknown)}"
+        for k, v in args.items():
+            if not _check_type(v, props[k]):
+                return f"Argument {k!r} should be of type {props[k]['type']}"
+        return None
+
+
+class ToolRegistry:
+    def __init__(self, timeout: float = 60.0, max_output_chars: int = 20_000):
+        self._tools: dict[str, Tool] = {}
+        self.timeout = timeout
+        self.max_output_chars = max_output_chars
+
+    def tool(self, fn: Callable[..., Any] | None = None, *, name: str | None = None):
+        """Decorator: @registry.tool or @registry.tool(name="x")."""
+
+        def register(f: Callable[..., Any]) -> Callable[..., Any]:
+            self.add(Tool.from_function(f, name))
+            return f
+
+        return register(fn) if fn else register
+
+    def add(self, tool: Tool) -> None:
+        if tool.spec.name in self._tools:
+            raise ValueError(f"Duplicate tool name: {tool.spec.name}")
+        self._tools[tool.spec.name] = tool
+
+    @property
+    def specs(self) -> list[ToolSpec]:
+        # Sorted, so the tool list (and therefore the prompt cache prefix) is stable.
+        return [self._tools[n].spec for n in sorted(self._tools)]
+
+    async def execute(self, call: ToolCall) -> ToolResult:
+        def err(msg: str) -> ToolResult:
+            return ToolResult(call.id, msg, is_error=True)
+
+        tool = self._tools.get(call.name)
+        if tool is None:
+            return err(f"No such tool: {call.name}")
+        if problem := tool.validate(call.input):
+            return err(problem)
+        try:
+            if inspect.iscoroutinefunction(tool.fn):
+                coro = tool.fn(**call.input)
+            else:
+                coro = asyncio.to_thread(tool.fn, **call.input)
+            output = await asyncio.wait_for(coro, self.timeout)
+        except asyncio.TimeoutError:
+            return err(f"Tool timed out after {self.timeout}s")
+        except Exception as e:  # noqa: BLE001 - the model should see every failure
+            return err(f"{type(e).__name__}: {e}")
+
+        text = output if isinstance(output, str) else repr(output)
+        if len(text) > self.max_output_chars:
+            dropped = len(text) - self.max_output_chars
+            text = text[: self.max_output_chars] + f"\n[truncated {dropped} characters]"
+        return ToolResult(call.id, text)
+
+    async def execute_all(self, calls: list[ToolCall]) -> list[ToolResult]:
+        return list(await asyncio.gather(*(self.execute(c) for c in calls)))
