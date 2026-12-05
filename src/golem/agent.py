@@ -1,12 +1,29 @@
-"""The agent loop: ask the model, run its tools, repeat until it stops asking."""
+"""The agent loop: ask the model, run its tools, repeat until it stops asking.
+
+`Agent.stream()` yields provider events (text as it arrives, tool calls forming)
+interleaved with the agent's own (tools starting and finishing, the run ending).
+A UI is just a consumer of that stream; `Agent.run()` is a consumer that ignores
+everything but the end.
+"""
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import aclosing
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import AsyncIterator
 
-from golem.messages import Message, Request, Response, StopReason, Usage
-from golem.providers.base import Provider
+from golem.messages import (
+    Message,
+    MessageStop,
+    Request,
+    StopReason,
+    StreamEvent,
+    ToolCall,
+    ToolResult,
+    Usage,
+)
+from golem.providers.base import Provider, StreamIncomplete
 from golem.tools import ToolRegistry
 
 
@@ -22,6 +39,25 @@ class RunResult:
         return self.messages[-1].text if self.messages else ""
 
 
+@dataclass(frozen=True)
+class ToolStarted:
+    call: ToolCall
+
+
+@dataclass(frozen=True)
+class ToolFinished:
+    call: ToolCall
+    result: ToolResult
+
+
+@dataclass(frozen=True)
+class RunDone:
+    result: RunResult
+
+
+AgentEvent = StreamEvent | ToolStarted | ToolFinished | RunDone
+
+
 @dataclass
 class Agent:
     provider: Provider
@@ -29,36 +65,69 @@ class Agent:
     tools: ToolRegistry = field(default_factory=ToolRegistry)
     system: str | None = None
     max_turns: int = 25
-    max_tokens: int = 16000
-    on_response: Callable[[Response], None] | None = None
+    max_tokens: int = 64000
 
     async def run(self, prompt: str | list[Message]) -> RunResult:
+        async for event in self.stream(prompt):
+            if isinstance(event, RunDone):
+                return event.result
+        raise AssertionError("Agent.stream ended without RunDone")
+
+    async def stream(self, prompt: str | list[Message]) -> AsyncIterator[AgentEvent]:
         messages = [Message.user(prompt)] if isinstance(prompt, str) else list(prompt)
         usage = Usage()
 
         for turn in range(1, self.max_turns + 1):
-            response = await self.provider.complete(
-                Request(
-                    model=self.model,
-                    messages=list(messages),  # snapshot: we keep appending to ours
-                    system=self.system,
-                    tools=self.tools.specs,
-                    max_tokens=self.max_tokens,
-                )
+            request = Request(
+                model=self.model,
+                messages=list(messages),  # snapshot: we keep appending to ours
+                system=self.system,
+                tools=self.tools.specs,
+                max_tokens=self.max_tokens,
             )
+            response = None
+            # aclosing: if our consumer abandons us mid-stream, close the provider's
+            # stream (and its HTTP connection) now, not whenever the GC gets round to it.
+            async with aclosing(self.provider.stream(request)) as events:
+                async for event in events:
+                    yield event
+                    if isinstance(event, MessageStop):
+                        response = event.response
+            if response is None:
+                raise StreamIncomplete(self.provider.name, "stream ended without MessageStop")
+
             usage += response.usage
             messages.append(response.message)
-            if self.on_response:
-                self.on_response(response)
 
             calls = response.message.tool_calls
             # Check the stop reason before running anything: a call cut off by
             # max_tokens may have truncated arguments.
             if response.stop_reason is not StopReason.TOOL_USE or not calls:
-                return RunResult(messages, usage, turn, response.stop_reason)
+                yield RunDone(RunResult(messages, usage, turn, response.stop_reason))
+                return
 
-            # Every result goes back in a single user message.
-            results = await self.tools.execute_all(calls)
-            messages.append(Message("user", list(results)))
+            results: dict[str, ToolResult] = {}
+            async with aclosing(self._run_tools(calls)) as tool_events:
+                async for event in tool_events:
+                    if isinstance(event, ToolFinished):
+                        results[event.call.id] = event.result
+                    yield event
+            # Every result goes back in a single user message, in call order.
+            messages.append(Message("user", [results[c.id] for c in calls]))
 
-        return RunResult(messages, usage, self.max_turns, "max_turns")
+        yield RunDone(RunResult(messages, usage, self.max_turns, "max_turns"))
+
+    async def _run_tools(self, calls: list[ToolCall]) -> AsyncIterator[ToolStarted | ToolFinished]:
+        """Run calls in parallel, reporting each as it finishes rather than all at the end."""
+        pending = {asyncio.create_task(self.tools.execute(c)): c for c in calls}
+        try:
+            for call in calls:
+                yield ToolStarted(call)
+            while pending:
+                done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    yield ToolFinished(pending.pop(task), task.result())
+        finally:
+            # If our consumer walks away (Ctrl-C, an exception), don't leave tools running.
+            for task in pending:
+                task.cancel()

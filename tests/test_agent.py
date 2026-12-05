@@ -82,3 +82,58 @@ async def test_does_not_run_tools_when_truncated():
     result = await Agent(provider, "m", tools).run("go")
     assert result.stop_reason is StopReason.MAX_TOKENS
     assert ran == []
+
+
+async def test_stream_yields_provider_and_agent_events_in_order():
+    from golem.agent import RunDone, ToolFinished, ToolStarted
+    from golem.messages import BlockStop, MessageStop, TextDelta, ToolCallStart
+
+    tools = ToolRegistry()
+
+    @tools.tool
+    def echo(s: str) -> str:
+        """Echo."""
+        return s
+
+    provider = ScriptedProvider(
+        [
+            _resp([Text("hi"), ToolCall("c1", "echo", {"s": "x"})], StopReason.TOOL_USE),
+            _resp([Text("done")], StopReason.END_TURN),
+        ]
+    )
+    kinds = [type(e).__name__ async for e in Agent(provider, "m", tools).stream("go")]
+    assert kinds == [
+        "TextDelta", "BlockStop", "ToolCallStart", "ToolCallDelta", "BlockStop", "MessageStop",
+        "ToolStarted", "ToolFinished",
+        "TextDelta", "BlockStop", "MessageStop",
+        "RunDone",
+    ]
+
+
+async def test_abandoning_the_stream_cancels_running_tools():
+    import asyncio
+
+    from golem.agent import ToolStarted
+
+    cancelled = asyncio.Event()
+    tools = ToolRegistry()
+
+    @tools.tool
+    async def slow() -> str:
+        """Slow."""
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return ""
+
+    provider = ScriptedProvider([_resp([ToolCall("c1", "slow", {})], StopReason.TOOL_USE)])
+    stream = Agent(provider, "m", tools).stream("go")
+    async for event in stream:
+        if isinstance(event, ToolStarted):
+            break
+    # Let the tool task actually start before we walk away.
+    await asyncio.sleep(0)
+    await stream.aclose()
+    await asyncio.wait_for(cancelled.wait(), 1)

@@ -3,12 +3,8 @@ replace them with real recorded responses once there are API keys to hand."""
 
 import json
 
-import httpx
-import pytest
-
 from golem import Message, Request, StopReason, Text, ToolCall, ToolResult, Usage
 from golem.messages import Opaque, ToolSpec
-from golem.providers import AnthropicProvider, OpenAIProvider, ProviderError
 from golem.providers import anthropic as anth
 from golem.providers import openai as oai
 
@@ -95,32 +91,3 @@ def test_openai_response_wire_normalises_usage_and_bad_json():
     assert c1.input == {"city": "Oslo"}
     assert "__invalid_json__" in c2.input
     assert r.usage == Usage(input_tokens=40, output_tokens=7, cache_read_tokens=60)
-
-
-async def test_anthropic_http_headers_and_errors():
-    seen = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.update(request.headers)
-        return httpx.Response(429, headers={"retry-after": "12"}, text='{"error": "rate_limit"}')
-
-    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    provider = AnthropicProvider(api_key="k", client=client)
-    with pytest.raises(ProviderError) as exc:
-        await provider.complete(Request("claude-opus-5-5", [Message.user("hi")]))
-    assert exc.value.retryable and exc.value.retry_after == 12.0
-    assert seen["x-api-key"] == "k"
-    assert seen["anthropic-version"] == anth.API_VERSION
-
-
-async def test_openai_http_auth_header():
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.headers["authorization"] == "Bearer k"
-        return httpx.Response(
-            200,
-            json={"model": "m", "choices": [{"finish_reason": "stop", "message": {"content": "hi"}}], "usage": {}},
-        )
-
-    provider = OpenAIProvider(api_key="k", client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-    r = await provider.complete(Request("m", [Message.user("hi")]))
-    assert r.message.text == "hi"

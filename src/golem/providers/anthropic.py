@@ -1,24 +1,37 @@
-"""Anthropic Messages API over raw HTTP."""
+"""Anthropic Messages API over raw HTTP, streamed."""
 
 from __future__ import annotations
 
+import json
 import os
-from typing import Any
+from typing import Any, AsyncIterator
 
 import httpx
 
 from golem.messages import (
+    BlockStop,
     Message,
+    MessageStop,
     Opaque,
     Request,
     Response,
     StopReason,
+    StreamEvent,
     Text,
+    TextDelta,
     ToolCall,
+    ToolCallDelta,
+    ToolCallStart,
     ToolResult,
     Usage,
 )
-from golem.providers.base import raise_for_status
+from golem.providers.base import (
+    ProviderError,
+    StreamIncomplete,
+    parse_tool_arguments,
+    raise_for_status,
+)
+from golem.providers.sse import SSEEvent, iter_sse
 
 NAME = "anthropic"
 API_VERSION = "2026-10-21"
@@ -99,6 +112,88 @@ def response_from_wire(data: dict[str, Any]) -> Response:
     )
 
 
+class _StreamState:
+    """Rebuilds the non-streaming response body from stream events.
+
+    The finished body goes through response_from_wire, so streaming and
+    non-streaming share one parser and can't drift apart.
+    """
+
+    def __init__(self) -> None:
+        self.message: dict[str, Any] = {}
+        self.blocks: dict[int, dict[str, Any]] = {}
+        self.json_parts: dict[int, list[str]] = {}
+        self.done = False
+
+    def feed(self, sse: SSEEvent) -> list[StreamEvent]:
+        data = json.loads(sse.data)
+        match data.get("type"):
+            case "message_start":
+                self.message = dict(data["message"])
+                return []
+            case "content_block_start":
+                i, block = data["index"], dict(data["content_block"])
+                self.blocks[i] = block
+                if block.get("type") == "tool_use":
+                    self.json_parts[i] = []
+                    return [ToolCallStart(i, block["id"], block["name"])]
+                return []
+            case "content_block_delta":
+                return self._delta(data["index"], data["delta"])
+            case "content_block_stop":
+                i = data["index"]
+                block = self.blocks[i]
+                if i in self.json_parts:
+                    block["input"] = parse_tool_arguments("".join(self.json_parts.pop(i)))
+                return [BlockStop(i, block_from_wire(block))]
+            case "message_delta":
+                self.message.update(data.get("delta") or {})
+                usage = self.message.setdefault("usage", {})
+                # message_delta usage is cumulative; null means "unchanged".
+                usage.update({k: v for k, v in (data.get("usage") or {}).items() if v is not None})
+                return []
+            case "message_stop":
+                self.message["content"] = [self.blocks[i] for i in sorted(self.blocks)]
+                self.done = True
+                return [MessageStop(response_from_wire(self.message))]
+            case "error":
+                raise _stream_error(data.get("error") or {})
+            case _:
+                return []  # ping, and anything added after this was written
+
+    def _delta(self, i: int, delta: dict[str, Any]) -> list[StreamEvent]:
+        block = self.blocks[i]
+        match delta.get("type"):
+            case "text_delta":
+                block["text"] = block.get("text", "") + delta["text"]
+                return [TextDelta(i, delta["text"])]
+            case "input_json_delta":
+                self.json_parts[i].append(delta["partial_json"])
+                return [ToolCallDelta(i, delta["partial_json"])]
+            case "citations_delta":
+                block.setdefault("citations", []).append(delta["citation"])
+                return []
+            case _:
+                # thinking_delta, signature_delta and future string deltas: append each
+                # field onto the block, so opaque blocks are rebuilt exactly.
+                for key, value in delta.items():
+                    if key == "type":
+                        continue
+                    if isinstance(value, str):
+                        block[key] = block.get(key, "") + value
+                    else:
+                        block[key] = value
+                return []
+
+
+_ERROR_STATUS = {"overloaded_error": 529, "rate_limit_error": 429, "api_error": 500}
+
+
+def _stream_error(error: dict[str, Any]) -> ProviderError:
+    status = _ERROR_STATUS.get(error.get("type", ""), 400)
+    return ProviderError(NAME, status, json.dumps(error))
+
+
 class AnthropicProvider:
     name = NAME
 
@@ -113,15 +208,20 @@ class AnthropicProvider:
         self._base_url = base_url.rstrip("/")
         self._client = client or httpx.AsyncClient(timeout=timeout)
 
-    async def complete(self, request: Request) -> Response:
-        resp = await self._client.post(
-            f"{self._base_url}/v1/messages",
-            json=request_to_wire(request),
-            headers={
-                "x-api-key": self._api_key,
-                "anthropic-version": API_VERSION,
-                "content-type": "application/json",
-            },
-        )
-        raise_for_status(NAME, resp)
-        return response_from_wire(resp.json())
+    async def stream(self, request: Request) -> AsyncIterator[StreamEvent]:
+        body = request_to_wire(request) | {"stream": True}
+        headers = {
+            "x-api-key": self._api_key,
+            "anthropic-version": API_VERSION,
+            "content-type": "application/json",
+        }
+        async with self._client.stream(
+            "POST", f"{self._base_url}/v1/messages", json=body, headers=headers
+        ) as resp:
+            await raise_for_status(NAME, resp)
+            state = _StreamState()
+            async for sse in iter_sse(resp.aiter_lines()):
+                for event in state.feed(sse):
+                    yield event
+            if not state.done:
+                raise StreamIncomplete(NAME, "stream ended before message_stop")
