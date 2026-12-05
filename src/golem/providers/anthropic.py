@@ -64,7 +64,21 @@ def block_to_wire(block: Any) -> dict[str, Any] | None:
     raise TypeError(f"Unknown block: {block!r}")
 
 
-def request_to_wire(req: Request, eager_input_streaming: bool = False) -> dict[str, Any]:
+CACHE = {"type": "ephemeral"}  # the default 5-minute lifetime, refreshed by every read
+
+
+def request_to_wire(req: Request, eager_input_streaming: bool = False, cache: bool = False) -> dict[str, Any]:
+    """The Messages API body for `req`.
+
+    With `cache`, two cache breakpoints: one at the end of the system prompt and
+    one on the last block of the conversation. The API renders tools, then
+    system, then messages, and caches by exact prefix, so the first covers the
+    tools and system prompt (identical on every request) and the second the
+    whole conversation so far: the next request finds it and pays the cache-read
+    price for everything up to there, and only the new turn at full price.
+    That relies on everything before the breakpoint being byte-identical from
+    one request to the next; see tests/test_caching.py.
+    """
     body: dict[str, Any] = {
         "model": req.model,
         "max_tokens": req.max_tokens,
@@ -77,14 +91,30 @@ def request_to_wire(req: Request, eager_input_streaming: bool = False) -> dict[s
         ],
     }
     if req.system:
-        body["system"] = req.system
+        if cache:
+            body["system"] = [{"type": "text", "text": req.system, "cache_control": CACHE}]
+        else:
+            body["system"] = req.system
     if req.tools:
         body["tools"] = [
             {"name": t.name, "description": t.description, "input_schema": t.input_schema}
             | ({"eager_input_streaming": True} if eager_input_streaming else {})
             for t in req.tools
         ]
+    if cache:
+        _mark_last_block(body["messages"])
     return body
+
+
+def _mark_last_block(messages: list[dict[str, Any]]) -> None:
+    """Put a breakpoint on the conversation's last block (a copy: never mutate preserved blocks)."""
+    if not messages or not messages[-1]["content"]:
+        return
+    content = messages[-1]["content"]
+    last = content[-1]
+    if last.get("type") == "text" and not last.get("text"):
+        return  # the API refuses cache_control on an empty text block
+    content[-1] = {**last, "cache_control": CACHE}
 
 
 def block_from_wire(data: dict[str, Any]) -> Text | ToolCall | Opaque:
@@ -212,7 +242,9 @@ class AnthropicProvider:
         client: httpx.AsyncClient | None = None,
         timeout: float = 600.0,
         eager_input_streaming: bool = True,
+        prompt_caching: bool = True,
     ):
+        self._cache = prompt_caching
         # Stream tool inputs as they're generated rather than buffering them
         # server-side; matters when the input is a whole file for write_file.
         # The API stops validating them, which our tool layer already does.
@@ -222,7 +254,7 @@ class AnthropicProvider:
         self._client = client or httpx.AsyncClient(timeout=timeout)
 
     async def stream(self, request: Request) -> AsyncIterator[StreamEvent]:
-        body = request_to_wire(request, self._eager) | {"stream": True}
+        body = request_to_wire(request, self._eager, self._cache) | {"stream": True}
         headers = {
             "x-api-key": self._api_key,
             "anthropic-version": API_VERSION,

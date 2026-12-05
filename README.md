@@ -103,6 +103,17 @@ counted and its cost shown as unknown, with a warning, rather than guessed. Call
 fail or are cancelled part-way are counted from whatever usage the provider had
 reported by then, and every retry attempt counts separately.
 
+### Prompt caching
+
+In an agent loop nearly every input token repeats the previous request. golem marks two
+Anthropic cache breakpoints, at the end of the system prompt and on the conversation's
+last block, so each request reads everything before its new turn from the cache, at a
+twentieth of the input price on Opus 5.5. OpenAI caches automatically. Both depend on each
+request starting with exactly the bytes of the one before, which `tests/test_caching.py`
+checks across a realistic session. `/cost` shows the hit rate, and golem warns if three
+sizeable calls in a row get no hits, since a broken cache otherwise fails silently. Turn it off with
+`GOLEM_PROVIDERS__ANTHROPIC__PROMPT_CACHING=false`.
+
 ### Instructions
 
 golem's own system prompt is in `src/golem/prompts/system.md`. To it are added, in order:

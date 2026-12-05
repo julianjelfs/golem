@@ -48,6 +48,9 @@ SCHEMA: dict[str, Setting] = {
     ),
     "permissions.ask": Setting(list, [], "Rules for tool calls to ask about", merge=True),
     "permissions.deny": Setting(list, [], "Rules for tool calls to refuse", merge=True),
+    "providers.anthropic.prompt_caching": Setting(
+        bool, True, "Mark cache breakpoints so repeated prompt prefixes are billed as cache reads"
+    ),
     "providers.anthropic.base_url": Setting(
         str, "https://api.anthropic.com", "Anthropic API base URL", project=False
     ),
@@ -136,6 +139,11 @@ def _coerce(key: str, value: Any, origin: str) -> Any:
         return value
     if setting.type is float and isinstance(value, int) and not isinstance(value, bool):
         value = float(value)
+    if isinstance(value, str) and setting.type is bool:  # from the environment; bool("false") is True
+        flag = value.strip().lower()
+        if flag not in ("true", "false", "1", "0", "yes", "no", "on", "off"):
+            raise ConfigError(f"{origin}: {key} should be true or false, got {value!r}")
+        value = flag in ("true", "1", "yes", "on")
     if isinstance(value, str) and setting.type is not str:  # from the environment
         try:
             value = setting.type(value)
