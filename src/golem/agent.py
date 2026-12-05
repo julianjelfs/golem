@@ -13,6 +13,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import AsyncIterator
 
+from golem.conversation import CANCELLED_TOOL, Conversation
 from golem.messages import (
     Message,
     MessageStop,
@@ -67,14 +68,25 @@ class Agent:
     max_turns: int = 25
     max_tokens: int = 64000
 
-    async def run(self, prompt: str | list[Message]) -> RunResult:
+    async def run(self, prompt: str | list[Message] | Conversation) -> RunResult:
         async for event in self.stream(prompt):
             if isinstance(event, RunDone):
                 return event.result
         raise AssertionError("Agent.stream ended without RunDone")
 
-    async def stream(self, prompt: str | list[Message]) -> AsyncIterator[AgentEvent]:
-        messages = [Message.user(prompt)] if isinstance(prompt, str) else list(prompt)
+    async def stream(self, prompt: str | list[Message] | Conversation) -> AsyncIterator[AgentEvent]:
+        """Run until the model stops asking for tools.
+
+        Given a Conversation, it is updated in place as the run goes, so if the
+        run is cancelled the caller still has everything that completed.
+        """
+        if isinstance(prompt, Conversation):
+            conversation = prompt
+        elif isinstance(prompt, str):
+            conversation = Conversation([Message.user(prompt)])
+        else:
+            conversation = Conversation(list(prompt))
+        messages = conversation.messages
         usage = Usage()
 
         for turn in range(1, self.max_turns + 1):
@@ -107,13 +119,22 @@ class Agent:
                 return
 
             results: dict[str, ToolResult] = {}
-            async with aclosing(self._run_tools(calls)) as tool_events:
-                async for event in tool_events:
-                    if isinstance(event, ToolFinished):
-                        results[event.call.id] = event.result
-                    yield event
-            # Every result goes back in a single user message, in call order.
-            messages.append(Message("user", [results[c.id] for c in calls]))
+            try:
+                async with aclosing(self._run_tools(calls)) as tool_events:
+                    async for event in tool_events:
+                        if isinstance(event, ToolFinished):
+                            results[event.call.id] = event.result
+                        yield event
+            finally:
+                # Every result goes back in a single user message, in call order.
+                # In `finally` so a cancelled turn still records what completed:
+                # if a tool wrote a file before the cancel, the model should know.
+                messages.append(
+                    Message(
+                        "user",
+                        [results.get(c.id) or ToolResult(c.id, CANCELLED_TOOL, is_error=True) for c in calls],
+                    )
+                )
 
         yield RunDone(RunResult(messages, usage, self.max_turns, "max_turns"))
 

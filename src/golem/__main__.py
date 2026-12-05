@@ -1,8 +1,11 @@
 """Command line.
 
-    golem "prompt" [--provider ...] [--model ...] [--max-tokens N]
+    golem                             interactive session
+    golem "prompt"                    one-shot (or pipe the prompt in on stdin)
     golem config                      show effective config and where each value came from
     golem auth set|clear <provider>   store or remove an API key in the OS keyring
+
+Shared flags for the first two: --provider, --model, --max-tokens.
 """
 
 from __future__ import annotations
@@ -10,19 +13,19 @@ from __future__ import annotations
 import argparse
 import asyncio
 import getpass
-import json
 import sys
 from pathlib import Path
 
-from golem.agent import RunDone, ToolFinished, ToolStarted
+from rich.console import Console
+
 from golem.app import build_agent
 from golem.config import ConfigError, load_config
 from golem.credentials import ENV_VARS, CredentialError, delete_api_key, find_api_key, store_api_key
-from golem.messages import Retrying, StreamReset, TextDelta, ToolCallStart
 from golem.providers import ProviderError
 from golem.redact import configure_logging, redact
+from golem.ui.render import TurnRenderer
+from golem.ui.repl import Repl
 
-DIM, RED, RESET = "\033[2m", "\033[31m", "\033[0m"
 SUBCOMMANDS = ("config", "auth")
 
 
@@ -30,45 +33,28 @@ def _err(text: str) -> None:
     print(redact(text), file=sys.stderr, flush=True)
 
 
-async def _run(args: argparse.Namespace) -> None:
+async def _one_shot(agent, prompt: str) -> None:
+    out = Console()
+    # In a terminal everything goes to one console. Piped, only the model's text
+    # goes to stdout, so `golem "..." > answer.md` captures just the answer.
+    chrome = out if out.is_terminal else Console(stderr=True)
+    with TurnRenderer(out, chrome) as renderer:
+        async for event in agent.stream(prompt):
+            renderer.handle(event)
+
+
+def _run(args: argparse.Namespace) -> None:
     config = load_config(
         Path.cwd(),
         flags={"provider": args.provider, "model": args.model, "max_tokens": args.max_tokens},
     )
     agent = build_agent(config, Path.cwd())
-
-    at_line_start = True
-    async for event in agent.stream(args.prompt):
-        match event:
-            case TextDelta(text=text):
-                sys.stdout.write(text)
-                sys.stdout.flush()
-                at_line_start = text.endswith("\n")
-            case StreamReset():
-                # A terminal can't un-print, so mark the break; the retry resends it all.
-                if not at_line_start:
-                    print()
-                _err(f"{RED}[connection lost; restarting this response]{RESET}")
-                at_line_start = True
-            case Retrying(attempt=attempt, delay=delay, error=error):
-                _err(f"{DIM}[attempt {attempt} failed: {type(error).__name__}; retrying in {delay:.1f}s]{RESET}")
-            case ToolCallStart():
-                if not at_line_start:
-                    print()
-                    at_line_start = True
-            case ToolStarted(call=call):
-                _err(f"{DIM}-> {call.name}({json.dumps(call.input)[:200]}){RESET}")
-            case ToolFinished(result=result) if result.is_error:
-                _err(f"{RED}   error: {result.content[:200]}{RESET}")
-            case RunDone(result=result):
-                if not at_line_start:
-                    print()
-                u = result.usage
-                _err(
-                    f"\n{DIM}[{result.turns} turns, stop={result.stop_reason}, in={u.input_tokens} "
-                    f"out={u.output_tokens} cache_read={u.cache_read_tokens} "
-                    f"cache_write={u.cache_write_tokens}]{RESET}"
-                )
+    if args.prompt is not None:
+        asyncio.run(_one_shot(agent, args.prompt))
+    elif not sys.stdin.isatty():
+        asyncio.run(_one_shot(agent, sys.stdin.read()))
+    else:
+        asyncio.run(Repl(agent, Console()).run())
 
 
 def _config_command(argv: list[str]) -> None:
@@ -99,11 +85,11 @@ def _auth_command(argv: list[str]) -> None:
 
 def _prompt_command(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(prog="golem", epilog="Also: golem config, golem auth")
-    parser.add_argument("prompt")
+    parser.add_argument("prompt", nargs="?", help="omit for an interactive session")
     parser.add_argument("--provider", choices=["anthropic", "openai"])
     parser.add_argument("--model")
     parser.add_argument("--max-tokens", type=int)
-    asyncio.run(_run(parser.parse_args(argv)))
+    _run(parser.parse_args(argv))
 
 
 def main() -> None:
