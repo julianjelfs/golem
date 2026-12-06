@@ -37,6 +37,7 @@ def build_provider(config: Config, meter: Meter | None = None, tracer: Tracer | 
         inner = AnthropicProvider(
             api_key=key, base_url=base_url, client=client,
             prompt_caching=config["providers.anthropic.prompt_caching"],
+            fallbacks=None if config["providers.anthropic.fallbacks"] == "off" else config["providers.anthropic.fallbacks"],
         )
     else:
         inner = OpenAIProvider(api_key=key, base_url=base_url, client=client)
@@ -108,6 +109,7 @@ def build_agent(
         tools=tools,
         system=(prompt or build_system_prompt(root)).render(),
         max_turns=config["max_turns"],
+        max_repeats=config["max_repeats"],
         max_tokens=config["max_tokens"],
         permissions=build_policy(config, yolo),
         context=build_context_manager(config),

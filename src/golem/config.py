@@ -38,7 +38,10 @@ SCHEMA: dict[str, Setting] = {
     "provider": Setting(str, "anthropic", "Which provider to use", choices=("anthropic", "openai")),
     "model": Setting(str, None, "Model ID; defaults per provider where there's a sensible default"),
     "max_tokens": Setting(int, 64000, "Output token limit per response"),
-    "max_turns": Setting(int, 25, "Model calls per prompt before stopping"),
+    "max_turns": Setting(int, 25, "Model calls per prompt before stopping (the REPL offers to carry on)"),
+    "max_repeats": Setting(
+        int, 3, "Identical rounds of tool calls (same calls, same results) before the model is told; one more stops the run. 0: off"
+    ),
     "tools.timeout": Setting(float, 60.0, "Seconds before a tool call is abandoned"),
     "tools.max_output_chars": Setting(int, 20000, "Tool output beyond this is truncated"),
     "retry.max_attempts": Setting(int, 6, "Attempts per request, including the first"),
@@ -69,6 +72,11 @@ SCHEMA: dict[str, Setting] = {
     ),
     "providers.anthropic.task_budget": Setting(
         bool, False, "Also tell the model its token budget for each prompt, so it paces itself (task budgets beta)"
+    ),
+    "providers.anthropic.fallbacks": Setting(
+        str, "default", "When a model declines, let the API answer with another, picked by refusal category "
+        "(server-side fallbacks beta; models that support it). 'off' to see refusals as they are",
+        choices=("default", "off"),
     ),
     "providers.anthropic.base_url": Setting(
         str, "https://api.anthropic.com", "Anthropic API base URL", project=False

@@ -195,6 +195,45 @@ one as well; golem's own check still does the stopping. `evals/budgets.py` runs 
 that can't finish against a budget: offline to test the mechanics, `--live` to compare
 the model with and without a task budget.
 
+### Stuck loops and stop reasons
+
+A model stuck in a loop tends to make the same tool call over and over and get
+the same error back. golem counts rounds of tool calls that match the round
+before: the same calls with the same arguments, and the same results. On the
+third (`max_repeats`), a note goes after the results telling the model to try
+something else or say what's blocking it. If the fourth is the same again, the
+run stops. The results have to match as well, so polling something that's making
+progress doesn't count, and nor does re-reading a file after editing it.
+`max_repeats = 0` turns this off.
+
+Every stop reason gets handled, rather than just "tool calls or not":
+
+- **max_turns.** The REPL asks whether to carry on for another `max_turns` model
+  calls. It's still the same prompt, with the same budget.
+- **max_tokens, part-way through text.** The REPL asks whether to continue the
+  reply. Current Anthropic models don't allow prefilling a reply, so this is a
+  short user message asking the model to carry on from where it stopped.
+- **max_tokens, part-way through a tool call.** The call isn't run, since its
+  arguments may be cut off. It gets an error result saying so, and the model has
+  another go. Before this, the next request would have been rejected for having a
+  tool call with no result.
+- **refusal.** golem says who declined it and the category if the provider gave
+  one (Anthropic: `cyber`, `bio`, ...). Any partial reply is dropped rather than
+  built on. If the very first reply to a prompt was declined, the prompt is taken
+  out of the conversation, so it isn't sent again with your next message.
+- **Anthropic server-side fallbacks.** On by default
+  (`providers.anthropic.fallbacks = "default"`, or `"off"`): when a model
+  declines, the API answers with another model it picks by refusal category,
+  inside the same call, and golem tells you which. Only sent to the models that
+  take it. If the switch happens part-way through a reply, blocks the API won't
+  accept back (the declined model's thinking and tool calls) are dropped before
+  the reply joins the history.
+- **pause_turn**, for server-side tools. The reply is sent straight back, which
+  resumes it, up to 5 times in a row.
+- **model_context_window_exceeded.** golem says so and stops. Any cut-off tool
+  calls are answered so the history stays valid.
+- **Anything else.** golem names the unrecognised stop reason and stops.
+
 ### Prompt caching
 
 In an agent loop nearly every input token repeats the previous request. golem marks two

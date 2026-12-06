@@ -18,6 +18,7 @@ import httpx
 from golem.messages import (
     BlockStop,
     Message,
+    Refusal,
     MessageStop,
     Request,
     Response,
@@ -112,9 +113,19 @@ def response_from_wire(data: dict[str, Any]) -> Response:
 
     u = data.get("usage") or {}
     cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+    raw_stop = choice.get("finish_reason") or ""
+    stop = _STOP_REASONS.get(raw_stop, StopReason.OTHER)
+    refusal = None
+    # The model declining comes back as a `refusal` string with finish_reason "stop";
+    # a filter blocking it as finish_reason "content_filter".
+    if msg.get("refusal") or stop is StopReason.REFUSAL:
+        stop = StopReason.REFUSAL
+        refusal = Refusal("content_filter" if raw_stop == "content_filter" else None, msg.get("refusal") or None)
     return Response(
         message=Message("assistant", blocks),
-        stop_reason=_STOP_REASONS.get(choice.get("finish_reason") or "", StopReason.OTHER),
+        stop_reason=stop,
+        raw_stop_reason=raw_stop,
+        refusal=refusal,
         usage=Usage(
             input_tokens=(u.get("prompt_tokens") or 0) - cached,
             output_tokens=u.get("completion_tokens") or 0,
@@ -137,6 +148,7 @@ class _StreamState:
     def __init__(self) -> None:
         self.model = ""
         self.text: list[str] = []
+        self.refusal: list[str] = []
         self.tools: dict[int, dict[str, str]] = {}
         self.finish_reason: str | None = None
         self.usage: dict[str, Any] = {}
@@ -160,6 +172,8 @@ class _StreamState:
             if delta.get("content"):
                 self.text.append(delta["content"])
                 out.append(TextDelta(0, delta["content"]))
+            if delta.get("refusal"):
+                self.refusal.append(delta["refusal"])
             for tc in delta.get("tool_calls") or []:
                 n = tc["index"]
                 fn = tc.get("function") or {}
@@ -176,6 +190,8 @@ class _StreamState:
     def _finish(self) -> list[StreamEvent]:
         tool_order = sorted(self.tools)
         message: dict[str, Any] = {"role": "assistant", "content": "".join(self.text) or None}
+        if self.refusal:
+            message["refusal"] = "".join(self.refusal)
         if tool_order:
             message["tool_calls"] = [
                 {

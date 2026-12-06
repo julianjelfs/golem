@@ -78,10 +78,18 @@ async def test_does_not_run_tools_when_truncated():
         ran.append(x)
         return "ok"
 
-    provider = ScriptedProvider([_resp([ToolCall("c1", "act", {"x": "half"})], StopReason.MAX_TOKENS)])
+    provider = ScriptedProvider([
+        _resp([ToolCall("c1", "act", {"x": "half"})], StopReason.MAX_TOKENS),
+        _resp([ToolCall("c2", "act", {"x": "whole"})], StopReason.TOOL_USE),
+        _resp([Text("done")], StopReason.END_TURN),
+    ])
     result = await Agent(provider, "m", tools).run("go")
-    assert result.stop_reason is StopReason.MAX_TOKENS
-    assert ran == []
+    # The cut-off call never ran, but it was answered (so the history stays valid)
+    # and the model got another go.
+    assert ran == ["whole"]
+    answer = result.messages[2].content[0]
+    assert answer.tool_call_id == "c1" and answer.is_error and "max_tokens" in answer.content
+    assert result.text == "done"
 
 
 async def test_stream_yields_provider_and_agent_events_in_order():
