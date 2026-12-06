@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from golem.messages import Message, Text, ToolResult
+from golem.messages import Block, Message, Text, ToolResult
 
 CANCELLED_TOOL = "Cancelled by the user before this tool finished."
 INTERRUPTED_NOTE = "[The user interrupted your previous response.]"
@@ -47,15 +47,17 @@ class Conversation:
         if self.journal:
             self.journal.rewrite(messages)
 
-    def add_user_text(self, text: str) -> None:
+    def add_user_text(self, text: str, extra: list[Block] | None = None) -> None:
+        """Your message, and anything sent with it (resources you mentioned)."""
+        blocks = [Text(text), *(extra or [])]
         # Both APIs want alternating roles. If the last message is already from
         # the user (tool results, or a turn that never got a reply), add to it.
         # Replace rather than mutate: earlier Requests may hold the old message.
         if self.messages and self.messages[-1].role == "user":
             last = self.messages[-1]
-            self.replace_last(Message("user", [*last.content, Text(text)]))
+            self.replace_last(Message("user", [*last.content, *blocks]))
         else:
-            self.append(Message.user(text))
+            self.append(Message("user", blocks))
 
     def repair(self, note: str | None = INTERRUPTED_NOTE) -> None:
         """Make the history valid again after a turn ended abnormally.
