@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shlex
 import signal
+import webbrowser
 from pathlib import Path
 from typing import Callable, Protocol
 
@@ -49,7 +51,7 @@ COMMANDS = {
     "/context": "show the system prompt, its sources, and how full the context window is",
     "/budget": "show spending limits; /budget run|session AMOUNT|off sets one ($2, 200k)",
     "/effort [level]": "show or set how hard the model thinks and works: low, medium, high, xhigh, max",
-    "/mcp [restart NAME]": "show MCP servers and their tools; restart one",
+    "/mcp": "MCP servers: /mcp [restart|login|logout NAME], resources, prompts, prompt SERVER NAME a=b",
 }
 
 
@@ -174,7 +176,7 @@ class Repl:
 
     async def turn(self, text: str) -> None:
         before = list(self.conversation.messages)
-        self.conversation.add_user_text(text)
+        self.conversation.add_user_text(text, await self._mentioned(text))
         sent = list(self.conversation.messages)
         continuing = False
         while (result := await self._run(continuing)) is not None:
@@ -187,6 +189,18 @@ class Repl:
             if result.stop_reason is StopReason.MAX_TOKENS:
                 self.conversation.add_user_text(CONTINUE)
             continuing = True
+
+    async def _mentioned(self, text: str) -> list:
+        """Resources mentioned as @server:uri, read, to send with the prompt."""
+        manager = getattr(self.agent.tools, "mcp", None)
+        if manager is None:
+            return []
+        blocks, problems = await manager.expand_mentions(text)
+        for problem in problems:
+            self.console.print(Text(problem, style="yellow"))
+        for block in blocks:
+            self.console.print(Text(f"[attached {block.text.splitlines()[0]}]", style="dim"))
+        return blocks
 
     async def _run(self, continuing: bool) -> RunResult | None:
         """One run of the agent. None if it was cancelled or failed."""
@@ -249,22 +263,49 @@ class Repl:
 
     async def _mcp_command(self, arg: str) -> None:
         manager = getattr(self.agent.tools, "mcp", None)
+        say = lambda line: self.console.print(Text(line, style="dim"))  # noqa: E731
         if manager is None:
-            self.console.print(Text("No MCP servers configured ([mcp.servers.NAME] in user config).", style="dim"))
+            say("No MCP servers configured ([mcp.servers.NAME] in user config).")
             return
-        if arg.startswith("restart"):
-            name = arg.removeprefix("restart").strip()
-            try:
-                line = await manager.restart(name)
-            except McpError as e:
-                line = str(e)
-            self.console.print(Text(line, style="dim"))
-            return
-        for line in manager.describe():
-            self.console.print(Text(line, style="dim"))
-        mcp_tools = [n for n in self.agent.tools.names if n.startswith("mcp__")]
-        if mcp_tools:
-            self.console.print(Text("Tools: " + ", ".join(mcp_tools), style="dim"))
+        sub, _, rest = arg.partition(" ")
+        rest = rest.strip()
+        try:
+            match sub:
+                case "restart":
+                    say(await manager.restart(rest))
+                case "login":
+                    say(await manager.login(rest, webbrowser.open, self.console.print))
+                case "logout":
+                    say(f"Logged out of {rest}." if manager.logout(rest) else f"Not logged in to {rest}.")
+                case "resources":
+                    await manager.prepare()
+                    for line in manager.resource_lines(rest or None):
+                        say(line)
+                case "prompts":
+                    await manager.prepare()
+                    for line in manager.prompt_lines():
+                        say(line)
+                case "prompt":
+                    server, _, rest = rest.partition(" ")
+                    name, _, args = rest.strip().partition(" ")
+                    if not name:
+                        say("Usage: /mcp prompt SERVER NAME [arg=value ...]")
+                        return
+                    arguments = dict(a.split("=", 1) for a in shlex.split(args) if "=" in a)
+                    await manager.prepare()
+                    text = await manager.prompt_text(server, name, arguments)
+                    self.console.print(Text(text, style="cyan"))
+                    await self.turn(text)
+                case "":
+                    for line in manager.describe():
+                        say(line)
+                    mcp_tools = [n for n in self.agent.tools.names if n.startswith("mcp__")]
+                    if mcp_tools:
+                        say("Tools: " + ", ".join(mcp_tools))
+                case _:
+                    say("/mcp [restart|login|logout NAME] [resources [NAME]] [prompts] [prompt SERVER NAME arg=value...]")
+        except (McpError, ValueError) as e:
+            self.console.print(Text(str(e), style="yellow"))
 
     def _effort_command(self, arg: str) -> None:
         if arg:

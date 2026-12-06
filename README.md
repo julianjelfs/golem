@@ -36,7 +36,7 @@ src/golem/
   trace.py            recording raw API traffic, and reading it back
   window.py           keeping long conversations inside the context window
   shell.py            the shell tool, and splitting commands for permission rules
-  mcp.py              MCP client: servers over stdio, their tools in the registry
+  mcp/                MCP client: stdio and Streamable HTTP, OAuth, tools, resources, prompts
   fs.py               sandbox, ignore-aware file listing, glob matching
   evaluate.py         `golem eval`: running the eval set, checking, saving and comparing results
   __main__.py         `golem "prompt"` CLI
@@ -53,7 +53,7 @@ export ANTHROPIC_API_KEY=...             # or OPENAI_API_KEY, or `golem auth set
 uv run golem                             # interactive session
 uv run golem "What's in this directory?" # one-shot; or pipe the prompt in
 uv run golem config                      # effective settings and where each came from
-uv run golem mcp                         # start the configured MCP servers and list their tools
+uv run golem mcp                         # start the configured MCP servers and list what they offer
 ```
 
 ## In the REPL
@@ -350,9 +350,10 @@ so it isn't allowed to change where requests (and your key) are sent.
 
 ### MCP
 
-An MCP server is a program that offers tools over JSON-RPC on its stdin and
-stdout. golem's client is written by hand (`golem/mcp.py`), to see what the
-protocol actually asks of a client. Configure servers in your user config:
+MCP servers offer tools, resources and prompts over JSON-RPC: local ones on
+their stdin and stdout, remote ones over HTTP. golem's client is written by
+hand (`golem/mcp/`), to see what the protocol actually asks of a client.
+Configure servers in your user config:
 
 ```toml
 [mcp.servers.filesystem]
@@ -360,45 +361,86 @@ command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/notes"]
 read_only_hints = true          # believe it when it says a tool only reads
 
+[mcp.servers.linear]
+url = "https://mcp.linear.app/mcp"   # then: golem mcp login linear
+
 [mcp.servers.github]
 command = "github-mcp-server"
 args = ["stdio"]
 env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}" }
 ```
 
-Also per server: `cwd`, `timeout` (per tool call, else `tools.timeout`),
+Also per server: `timeout` (per tool call, else `tools.timeout`),
 `startup_timeout` (default 60s, for npx to fetch the package) and `enabled`.
+Local servers take `cwd`. Remote ones take `headers` (credentials as `${VAR}`
+references, instead of logging in), `scopes`, and for authorization servers
+that don't let clients register themselves, `client_id`, `client_secret` (a
+`${VAR}` reference) and `callback_port`.
+
+```sh
+golem mcp                    # start each server, list its tools, resources and prompts, stop it
+golem mcp login linear       # log in to a remote server (opens your browser)
+golem mcp logout linear
+```
 
 - **Tools are named `mcp__<server>__<tool>`**, with the server's own schema
   and description. They go through permissions like any other tool, and ask by
   default. Allow some with rules (`mcp__filesystem__read_*`), or set
   `read_only_hints` to trust the server's read-only annotations. Rule patterns
   match the arguments as compact JSON, e.g. `mcp__filesystem__write_file(*"path":"/tmp/*)`.
+- **Resources** are a server's data: files, pages, records. Mention one as
+  `@server:uri` in a prompt and it's read and sent along with it (`/mcp
+  resources` lists them). The model can list and read them too, with
+  `mcp_list_resources` and `mcp_read_resource`.
+- **Prompts** are a server's canned requests: `/mcp prompts` lists them, and
+  `/mcp prompt SERVER NAME arg=value` fills one in and sends it.
 - **Servers start at the first prompt**, all at once, so `golem config` and
   friends launch nothing. One that won't start is reported and left out; the
-  rest carry on. `/mcp` shows each server's state, and `/mcp restart NAME` restarts one.
-- **When a server dies**, the call in flight fails and isn't retried, since it
-  may already have done something. The next call starts the server again, up
-  to three times in five minutes.
+  rest carry on. `/mcp` shows each server's state, and `/mcp restart NAME`
+  restarts one.
+- **When a local server dies**, the call in flight fails and isn't retried,
+  since it may already have done something. The next call starts the server
+  again, up to three times in five minutes.
 - **Giving up on a call** (timeout, Ctrl-C) sends `notifications/cancelled`,
   so the server can stop working on it.
 - **A change to a server's tools** (`notifications/tools/list_changed`) is
   picked up straight away. The tool list is part of the cached prompt prefix,
   so the next call pays for a cache write.
-- **At exit**, golem closes each server's stdin, then sends SIGTERM, then
-  SIGKILL, to the server's whole process group, so the `node` that `npx`
-  starts goes too.
-- **Servers get a minimal environment** (PATH, HOME, locale, proxy and CA
-  settings) plus their `env`, not golem's whole environment with your API
-  keys in it. An `env` variable whose name looks like a secret must be a
+- **At exit**, golem closes each local server's stdin, then sends SIGTERM,
+  then SIGKILL, to the server's whole process group, so the `node` that `npx`
+  starts goes too. Remote sessions are ended with a DELETE.
+- **Local servers get a minimal environment** (PATH, HOME, locale, proxy and
+  CA settings) plus their `env`, not golem's whole environment with your API
+  keys in it. A variable or header whose name looks like a secret must be a
   `${VAR}` reference.
-- **Only user config can add servers.** A server is a program golem runs, and
-  project config arrives with whatever repo you cloned.
+- **Only user config can add servers.** A server is a program golem runs, or
+  somewhere it sends your prompts' contents, and project config arrives with
+  whatever repo you cloned.
 
-Not yet: the HTTP transport, resources and auth (#21). golem offers servers
-no client capabilities (roots, sampling, elicitation), so the filesystem
-server uses the directories in its arguments. Images and other binary content
-in results are described to the model, not shown to it.
+**Remote servers** speak Streamable HTTP: each message is a POST, answered
+with JSON or with an event stream (the server's own requests and
+notifications, then the answer). golem keeps the server's session id, opens a
+GET stream for what the server says unprompted (if it offers one), resumes a
+stream that ends early with `Last-Event-ID`, and starts a new session if the
+server forgets ours.
+
+**Logging in** follows the MCP authorization spec. A 401 points at the
+server's protected-resource metadata, which names the authorization server.
+golem registers itself there if it can (dynamic client registration), then
+opens your browser with PKCE (it refuses servers that don't support S256) and
+a `resource` parameter so the token is only good for that server. It listens on
+127.0.0.1 for the redirect back. Tokens are refreshed before they expire, and
+when a server refuses one. If a refresh fails, the server is marked as needing
+a login: that never happens mid-turn, because it needs you and a browser.
+Tokens live in `~/.local/share/golem/mcp-auth/`, one file per server,
+readable only by you.
+
+Not yet: resource subscriptions, and anything a server might ask of golem
+(roots, sampling, elicitation), so the filesystem server uses the directories
+in its arguments. Images in tool results are described to the model, not shown
+to it. Servers that rely on a Client ID Metadata Document instead of
+registration need a `client_id` configured, because publishing that document
+means hosting it at an HTTPS URL.
 
 ### Evals
 

@@ -8,7 +8,8 @@
     golem trace [show] [FILE|ID]      read a trace recorded with --trace
     golem --resume [ID] ["prompt"]    carry on with the latest session here, or the one given
     golem auth set|clear <provider>   store or remove an API key in the OS keyring
-    golem mcp                         start the configured MCP servers, list their tools, stop them
+    golem mcp [list]                  start the configured MCP servers, list what they offer, stop them
+    golem mcp login|logout NAME       log in to (or out of) a remote MCP server
     golem eval [--task GLOB] [--repeat N] [--compare OLD [NEW]]   run the eval set (see evaluate.py)
 
 Shared flags for the first two: --provider, --model, --max-tokens, --yolo.
@@ -39,6 +40,7 @@ from golem.config import ConfigError, load_config
 from golem.context import build_system_prompt, describe_context
 from golem.credentials import ENV_VARS, CredentialError, delete_api_key, find_api_key, store_api_key
 from golem.evaluate import EvalError
+from golem.mcp import McpError
 from golem.pricing import Meter, PriceTable, PricingError, format_dollars, user_pricing_path
 from golem.providers import ProviderError
 from golem.redact import configure_logging, redact
@@ -63,7 +65,12 @@ async def _one_shot(agent, conversation, prompt: str, can_ask: bool, meter=None)
         from prompt_toolkit import PromptSession
 
         agent.approver = TerminalApprover(chrome, PromptSession(), lambda: renderer)
-    conversation.add_user_text(prompt)
+    extra = []
+    if manager := getattr(agent.tools, "mcp", None):  # @server:uri: resources to send with it
+        extra, problems = await manager.expand_mentions(prompt)
+        for problem in problems:
+            _err(f"golem: {problem}")
+    conversation.add_user_text(prompt, extra)
     stopped = False
     with renderer:
         async for event in agent.stream(conversation):
@@ -327,18 +334,40 @@ def _eval_command(argv: list[str]) -> None:
 
 
 def _mcp_command(argv: list[str]) -> None:
-    from golem.mcp import list_servers, parse_servers
+    from golem.mcp import McpManager, list_servers, parse_servers
 
-    argparse.ArgumentParser(prog="golem mcp", description="Start each configured MCP server, list its tools, stop it").parse_args(argv)
+    parser = argparse.ArgumentParser(prog="golem mcp", description="MCP servers: list what they offer, or log in to one")
+    parser.add_argument("action", nargs="?", choices=["list", "login", "logout"], default="list")
+    parser.add_argument("server", nargs="?", help="for login and logout")
+    args = parser.parse_args(argv)
     config = load_config(Path.cwd())
     servers = parse_servers(config["mcp.servers"])
     if not servers:
         print("No MCP servers configured. In your user config:\n\n"
               "    [mcp.servers.filesystem]\n    command = \"npx\"\n"
-              "    args = [\"-y\", \"@modelcontextprotocol/server-filesystem\", \"/some/dir\"]")
+              "    args = [\"-y\", \"@modelcontextprotocol/server-filesystem\", \"/some/dir\"]\n\n"
+              "    [mcp.servers.linear]\n    url = \"https://mcp.linear.app/mcp\"")
         return
-    for line in asyncio.run(list_servers(servers, Path.cwd())):
-        print(redact(line))
+    if args.action == "list":
+        for line in asyncio.run(list_servers(servers, Path.cwd())):
+            print(redact(line))
+        return
+    if not args.server:
+        sys.exit(f"golem mcp {args.action}: which server? ({', '.join(s.name for s in servers)})")
+    manager = McpManager(servers, Path.cwd())
+    if args.action == "logout":
+        print(f"Logged out of {args.server}." if manager.logout(args.server) else f"Not logged in to {args.server}.")
+        return
+
+    async def login() -> str:
+        import webbrowser
+
+        try:
+            return await manager.login(args.server, webbrowser.open, lambda line: print(line, flush=True))
+        finally:
+            await manager.aclose()
+
+    print(redact(asyncio.run(login())))
 
 
 def _prompt_command(argv: list[str]) -> None:
@@ -377,7 +406,7 @@ def main() -> None:
              "mcp": _mcp_command}[argv[0]](argv[1:])
         else:
             _prompt_command(argv)
-    except (BudgetError, ConfigError, CredentialError, EvalError, PricingError, SessionError) as e:
+    except (BudgetError, ConfigError, CredentialError, EvalError, McpError, PricingError, SessionError) as e:
         _err(f"golem: {e}")
         sys.exit(2)
     except ProviderError as e:

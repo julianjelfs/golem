@@ -160,7 +160,7 @@ async def test_servers_that_wont_start_are_reported_and_left_out(tmp_path):
         assert any("old" in p and "1999-01-01" in p for p in problems)
         assert any("command not found: /no/such/command" in p for p in problems)
         assert {n.split("__")[1] for n in registry.names if n.startswith("mcp__")} == {"good"}
-        assert manager.describe()[-1] == "off: not started (disabled)"
+        assert manager.describe()[-1] == "off: disabled"
     finally:
         await registry.aclose()
 
@@ -173,7 +173,7 @@ async def test_a_server_without_tools_has_none(tmp_path):
 
 async def test_shutdown_closes_stdin_and_the_server_exits(tmp_path):
     manager, registry, _ = await _manager(tmp_path)
-    process = manager.servers[0]._conn.process
+    process = manager.servers[0]._conn.transport.process
     await registry.aclose()
     assert process.returncode == 0  # it saw end of input and left on its own: no signal needed
 
@@ -184,13 +184,13 @@ async def test_shutdown_kills_a_server_that_ignores_its_stdin(tmp_path):
         "import signal, sys, time\n"
         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
         f"sys.argv = ['x']\nexec(open({FAKE!r}).read().replace('main()\\n', 'main(); time.sleep(60)\\n'))\n")
-    import golem.mcp as m
+    import golem.mcp.jsonrpc as m
 
     old, m.STOP_GRACE = m.STOP_GRACE, 0.2
     try:
         manager, registry, problems = await _manager(tmp_path, ServerConfig("stubborn", sys.executable, (str(stubborn),)))
         assert problems == []
-        process = manager.servers[0]._conn.process
+        process = manager.servers[0]._conn.transport.process
         await registry.aclose()
         assert process.returncode == -9
     finally:
@@ -254,7 +254,7 @@ def test_config(tmp_path):
     with pytest.raises(ConfigError, match="can't be set in project config"):
         load_config(tmp_path, env={"XDG_CONFIG_HOME": str(user)})
 
-    for bad, why in [({"x": {"args": []}}, "needs a command"), ({"a__b": {"command": "c"}}, "names are"),
+    for bad, why in [({"x": {"args": []}}, "needs either a command"), ({"a__b": {"command": "c"}}, "names are"),
                      ({"x": {"command": "c", "env": {"GITHUB_TOKEN": "ghp_literal"}}}, "looks like a secret"),
                      ({"x": {"command": "c", "colour": "red"}}, "unknown setting")]:
         with pytest.raises(ValueError, match=why):
