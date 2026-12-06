@@ -38,6 +38,7 @@ from golem.providers.base import (
     StreamIncomplete,
     parse_tool_arguments,
     raise_for_status,
+    rate_limits_from_headers,
 )
 from golem.providers.sse import SSEEvent, iter_sse
 
@@ -255,6 +256,8 @@ class OpenAIProvider:
             headers={"authorization": f"Bearer {self._api_key}"},
         ) as resp:
             await raise_for_status(NAME, resp)
+            if limits := rate_limits_from_headers(resp.headers):
+                yield limits
             state = _StreamState()
             async for sse in iter_sse(resp.aiter_lines()):
                 for event in state.feed(sse):

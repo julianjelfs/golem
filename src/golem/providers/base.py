@@ -9,8 +9,10 @@ import httpx
 
 from golem.messages import (
     BlockStop,
+    Capacity,
     MessageStop,
     Opaque,
+    RateLimitInfo,
     Request,
     Response,
     StreamEvent,
@@ -32,6 +34,7 @@ class ProviderError(Exception):
         body: str,
         retry_after: float | None = None,
         should_retry: bool | None = None,
+        rate_limits: RateLimitInfo | None = None,
     ):
         super().__init__(f"{provider} returned {status}: {body[:500]}")
         self.provider = provider
@@ -39,6 +42,7 @@ class ProviderError(Exception):
         self.body = body
         self.retry_after = retry_after
         self.should_retry = should_retry
+        self.rate_limits = rate_limits
 
     @property
     def retryable(self) -> bool:
@@ -123,7 +127,30 @@ async def raise_for_status(provider: str, resp: httpx.Response) -> None:
         resp.text,
         retry_after=parse_retry_after(resp.headers.get("retry-after")),
         should_retry=_should_retry(resp.headers.get("x-should-retry")),
+        rate_limits=rate_limits_from_headers(resp.headers),
     )
+
+
+# Header name -> (our name, field). Anthropic: anthropic-ratelimit-input-tokens-remaining.
+# OpenAI: x-ratelimit-remaining-tokens. Anthropic also sends a -reset time for each;
+# we don't need it, as the bucket refills continuously.
+_LIMIT_HEADERS = {
+    **{f"anthropic-ratelimit-{h}-{f}": (n, f) for h, n in (
+        ("requests", "requests"), ("tokens", "tokens"),
+        ("input-tokens", "input_tokens"), ("output-tokens", "output_tokens"),
+    ) for f in ("limit", "remaining")},
+    **{f"x-ratelimit-{f}-{h}": (h, f) for h in ("requests", "tokens") for f in ("limit", "remaining")},
+}
+
+
+def rate_limits_from_headers(headers: httpx.Headers) -> RateLimitInfo | None:
+    found: dict[str, dict[str, int]] = {}
+    for header, (name, field) in _LIMIT_HEADERS.items():
+        value = headers.get(header)
+        if value is not None and value.strip().isdigit():
+            found.setdefault(name, {})[field] = int(value)
+    limits = {n: Capacity(f["limit"], f["remaining"]) for n, f in found.items() if len(f) == 2}
+    return RateLimitInfo(limits) if limits else None
 
 
 def parse_tool_arguments(raw: str) -> dict:

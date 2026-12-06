@@ -51,6 +51,11 @@ SCHEMA: dict[str, Setting] = {
     "tools.max_output_chars": Setting(int, 20000, "Tool output beyond this is truncated"),
     "retry.max_attempts": Setting(int, 6, "Attempts per request, including the first"),
     "retry.max_total_wait": Setting(float, 300.0, "Most seconds to spend waiting between retries"),
+    "ratelimit.enabled": Setting(bool, True, "Hold calls back to stay inside the provider's rate limits"),
+    "ratelimit.max_concurrent": Setting(int, 8, "Most model calls in flight at once (0: no limit)"),
+    "ratelimit.requests_per_minute": Setting(int, None, "Request limit to assume until a response reports the real one"),
+    "ratelimit.input_tokens_per_minute": Setting(int, None, "Input token limit to assume until a response reports it"),
+    "ratelimit.output_tokens_per_minute": Setting(int, None, "Output token limit to assume until a response reports it"),
     "permissions.allow": Setting(
         list, [], "Rules for tool calls to allow without asking", project=False, merge=True
     ),

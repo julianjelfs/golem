@@ -275,6 +275,32 @@ class StreamReset:
 
 
 @dataclass(frozen=True)
+class Capacity:
+    limit: int
+    remaining: int
+
+
+@dataclass(frozen=True)
+class RateLimitInfo:
+    """What the provider's response headers said about its rate limits.
+
+    Keys: requests, input_tokens, output_tokens, tokens (input and output
+    together). Each is per minute, and covers everyone using the same key, not
+    just this process. The rate limiting layer consumes these.
+    """
+
+    limits: dict[str, Capacity]
+
+
+@dataclass(frozen=True)
+class Waiting:
+    """Holding a request back to stay inside a rate limit."""
+
+    seconds: float
+    reason: str
+
+
+@dataclass(frozen=True)
 class UsageUpdate:
     """Usage so far in a stream that hasn't finished: what's been billed if it never does.
 
@@ -289,5 +315,5 @@ class UsageUpdate:
 
 StreamEvent = (
     TextDelta | ThinkingDelta | ToolCallStart | ToolCallDelta | BlockStop | MessageStop | Retrying | StreamReset
-    | UsageUpdate
+    | UsageUpdate | RateLimitInfo | Waiting
 )
