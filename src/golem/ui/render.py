@@ -21,8 +21,10 @@ from rich.syntax import Syntax
 from rich.text import Text
 
 from golem.agent import LoopNotice, RunDone, ToolDenied, ToolFinished, ToolStarted
+from golem.budget import BudgetEvent
 from golem.messages import (
     MessageStop,
+    ModelSwitch,
     Retrying,
     StopReason,
     StreamReset,
@@ -35,7 +37,6 @@ from golem.messages import (
 )
 from golem.pricing import Meter, format_dollars
 from golem.redact import redact
-from golem.budget import BudgetEvent
 from golem.window import ContextEvent, format_tokens
 
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -198,10 +199,16 @@ class TurnRenderer:
                 if result.display and call.id not in self._previewed:
                     self.show_diff(redact(result.display))
                 self.status = "Thinking"
-            case StreamReset():
+            case StreamReset(quiet=quiet):
                 # The beauty of the live region: unfinished text can simply vanish.
                 self.pending = ""
-                self._line(Text("[connection lost; restarting this response]", style="yellow"))
+                if not quiet:
+                    self._line(Text("[connection lost; restarting this response]", style="yellow"))
+            case ModelSwitch(role=role, from_model=old, to_model=new, reason=reason):
+                self._flush_text()
+                where = "" if role == "main" else f" for {role}"
+                self._line(Text(f"[switched{where} from {old} to {new}: {reason}. The new model starts with a "
+                                "cold prompt cache, so its first call costs more]", style="yellow"))
             case Retrying(attempt=attempt, delay=delay, error=error):
                 self._line(Text(f"[attempt {attempt} failed: {type(error).__name__}; retrying in {delay:.1f}s]", style="dim yellow"))
                 self.status = "Waiting to retry"

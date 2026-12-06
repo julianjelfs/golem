@@ -69,8 +69,17 @@ SCHEMA: dict[str, Setting] = {
     "context.keep_tool_results": Setting(int, 4, "Most recent tool results never cleared"),
     "context.window": Setting(int, None, "Override the model's context window, in tokens"),
     "context.summary_model": Setting(
-        str, None, "Model that writes summaries (summarise strategy); default claude-haiku-5-5 on Anthropic, else the main model"
+        str, None, "Model that writes summaries; the same as roles.summarise = [\"MODEL\"] (which wins if set)"
     ),
+    "roles.main": Setting(
+        list, [], "The conversation's model, then its fallbacks: \"provider:model\" or \"model\". "
+        "The first is the model, unless `model` is set (then it falls back along these)", project=False,
+    ),
+    "roles.fast": Setting(list, [], "Quick, cheap work, then fallbacks; default claude-haiku-5-5 on Anthropic, "
+                          "else roles.main", project=False),
+    "roles.summarise": Setting(list, [], "Summaries when the context fills up, then fallbacks; default roles.fast",
+                               project=False),
+    "router.cooldown": Setting(float, 300.0, "Seconds a model that failed or refused is passed over before trying it again"),
     "budget.run_dollars": Setting(float, None, "Most one prompt may spend, in dollars (--budget)"),
     "budget.run_tokens": Setting(int, None, "Most one prompt may spend, in tokens read for the first time or written"),
     "budget.session_dollars": Setting(float, None, "Most a session may spend, in dollars (--session-budget)"),
@@ -187,6 +196,16 @@ def _coerce(key: str, value: Any, origin: str) -> Any:
                 raise ConfigError(f"{origin}: {key} should be a JSON array of strings")
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
             raise ConfigError(f"{origin}: {key} should be a list of strings")
+        if key.startswith("roles."):
+            from golem.router import parse_target
+
+            for entry in value:
+                try:
+                    target = parse_target(entry, "anthropic")
+                except ValueError as e:
+                    raise ConfigError(f"{origin}: {key}: {e}") from e
+                if target.provider not in SCHEMA["provider"].choices:  # type: ignore[operator]
+                    raise ConfigError(f"{origin}: {key}: unknown provider {target.provider!r} in {entry!r}")
         if key.startswith("permissions."):
             from golem.permissions import Rule, RuleError
 
@@ -280,5 +299,12 @@ def load_config(
     for key, value in (flags or {}).items():
         if value is not None:
             apply(key, value, f"--{key.replace('_', '-')}")
+
+    # Unless `model` is set, roles.main's first entry is the model (and its provider, if it names one).
+    if values["roles.main"] and values["model"] is None:
+        provider, sep, model = values["roles.main"][0].partition(":")
+        if sep:
+            values["provider"], sources["provider"] = provider, "roles.main"
+        values["model"], sources["model"] = (model if sep else provider), "roles.main"
 
     return Config(values, sources)

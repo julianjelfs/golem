@@ -300,6 +300,7 @@ class ContextManager:
     keep: int = 4
     window_override: int | None = None
     summary_model: str | None = None  # None: the conversation's own model
+    summary_provider: Provider | None = None  # None: the conversation's own provider
     # What we last measured, and for which conversation and how much of it.
     _measured: tuple[int, int, int] | None = field(default=None, repr=False)  # (id, messages, tokens)
 
@@ -410,7 +411,7 @@ class ContextManager:
             max_tokens=16000,
         )
         try:
-            response = await _complete(provider, request)
+            response = await _complete(self.summary_provider or provider, request)
         except Exception as e:  # noqa: BLE001 - carry on unsummarised; clearing still applies
             return [ContextEvent("failed", f"couldn't summarise the conversation ({e}); carrying on without")]
         summary = response.message.text.strip()

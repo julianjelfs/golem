@@ -13,7 +13,8 @@ from golem.builtin_tools import register_builtins
 from golem.config import Config
 from golem.context import SystemPrompt, build_system_prompt
 from golem.conversation import Conversation
-from golem.credentials import require_api_key
+from golem.credentials import find_api_key, require_api_key
+from golem.mcp import McpManager, parse_servers
 from golem.permissions import PermissionPolicy
 from golem.pricing import Meter, MeteredProvider, PriceTable, user_pricing_path
 from golem.providers import (
@@ -24,6 +25,7 @@ from golem.providers import (
 )
 from golem.providers.base import Provider
 from golem.ratelimit import RateLimitedProvider, RateLimiter
+from golem.router import RoutedProvider, Target, is_overloaded, parse_target
 from golem.sessions import (
     SessionInfo,
     SessionStore,
@@ -31,45 +33,92 @@ from golem.sessions import (
     repair_loaded,
     sessions_dir,
 )
-from golem.mcp import McpManager, parse_servers
 from golem.tools import ToolRegistry
 from golem.trace import Tracer, TracingTransport, traces_dir
 from golem.window import ContextManager, ContextWindows, user_models_path
 
+FAST_MODELS = {"anthropic": "claude-haiku-5-5"}  # cheap, and the same 1M window
 
-def build_provider(config: Config, meter: Meter | None = None, tracer: Tracer | None = None) -> Provider:
-    name = config["provider"]
-    key = require_api_key(name)
-    base_url = config[f"providers.{name}.base_url"]
-    client = None
-    if tracer is not None:
-        client = httpx.AsyncClient(timeout=600.0, transport=TracingTransport(httpx.AsyncHTTPTransport(), tracer))
-    inner: Provider
-    if name == "anthropic":
-        inner = AnthropicProvider(
-            api_key=key, base_url=base_url, client=client,
-            prompt_caching=config["providers.anthropic.prompt_caching"],
-            fallbacks=None if config["providers.anthropic.fallbacks"] == "off" else config["providers.anthropic.fallbacks"],
+
+def role_chain(config: Config, role: str) -> list[Target]:
+    """A role's models: the one to use, then its fallbacks (golem.router)."""
+    default = config["provider"]
+    listed = [parse_target(e, default) for e in config[f"roles.{role}"]]
+    if role == "main":
+        head = Target(default, config.model)
+        return [head, *[t for t in listed if t != head]]
+    if listed:
+        return listed
+    if role == "fast":
+        return [Target(default, FAST_MODELS[default])] if default in FAST_MODELS else role_chain(config, "main")
+    if role == "summarise":
+        if config["context.summary_model"]:
+            return [parse_target(config["context.summary_model"], default)]
+        return role_chain(config, "fast")
+    raise ValueError(f"no such role: {role}")
+
+
+class ProviderPool:
+    """The providers behind a set of roles: one per API, each Metered(RateLimited(raw)), made when first needed."""
+
+    def __init__(self, config: Config, meter: Meter | None = None, tracer: Tracer | None = None):
+        self.config = config
+        self.meter = meter
+        self.tracer = tracer
+        self._inner: dict[str, Provider] = {}
+
+    def inner(self, name: str) -> Provider:
+        if name in self._inner:
+            return self._inner[name]
+        config = self.config
+        key = require_api_key(name)  # CredentialError: the router falls back past it
+        base_url = config[f"providers.{name}.base_url"]
+        client = None
+        if self.tracer is not None:
+            client = httpx.AsyncClient(timeout=600.0, transport=TracingTransport(httpx.AsyncHTTPTransport(), self.tracer))
+        inner: Provider
+        if name == "anthropic":
+            inner = AnthropicProvider(
+                api_key=key, base_url=base_url, client=client,
+                prompt_caching=config["providers.anthropic.prompt_caching"],
+                fallbacks=None if config["providers.anthropic.fallbacks"] == "off" else config["providers.anthropic.fallbacks"],
+            )
+        else:
+            inner = OpenAIProvider(api_key=key, base_url=base_url, client=client)
+        if config["ratelimit.enabled"]:
+            inner = RateLimitedProvider(inner, build_limiter(config, name))
+        if self.meter is not None:
+            inner = MeteredProvider(inner, self.meter)  # inside the retries, so every attempt counts
+        self._inner[name] = inner
+        return inner
+
+    def connect(self, target: Target, has_fallback: bool) -> Provider:
+        policy = RetryPolicy(
+            max_attempts=self.config["retry.max_attempts"],
+            max_total_wait=self.config["retry.max_total_wait"],
+            # Overloaded, with somewhere else to go: go now, rather than after minutes of retries.
+            give_up=is_overloaded if has_fallback else None,
         )
-    else:
-        inner = OpenAIProvider(api_key=key, base_url=base_url, client=client)
-    if config["ratelimit.enabled"]:
-        inner = RateLimitedProvider(inner, build_limiter(config))
-    if meter is not None:
-        inner = MeteredProvider(inner, meter)  # inside the retries, so every attempt counts
-    policy = RetryPolicy(
-        max_attempts=config["retry.max_attempts"],
-        max_total_wait=config["retry.max_total_wait"],
-    )
-    return RetryingProvider(inner, policy)
+        return RetryingProvider(self.inner(target.provider), policy)
+
+    def router(self, role: str) -> RoutedProvider:
+        chain = role_chain(self.config, role)
+        if not any(find_api_key(t.provider) for t in chain):
+            require_api_key(chain[0].provider)  # say so now, not at the first prompt
+        return RoutedProvider(role, chain, self.connect, cooldown=self.config["router.cooldown"])
+
+
+def build_provider(config: Config, meter: Meter | None = None, tracer: Tracer | None = None,
+                   role: str = "main") -> RoutedProvider:
+    return ProviderPool(config, meter, tracer).router(role)
 
 
 _LIMITERS: dict[str, RateLimiter] = {}
 
 
-def build_limiter(config: Config) -> RateLimiter:
+def build_limiter(config: Config, name: str | None = None) -> RateLimiter:
     """One per provider per process, so every call to it (subagents, summaries) shares one account."""
-    name = config["provider"]
+    name = name or config["provider"]
     if name not in _LIMITERS:
         configured = {
             kind: config[f"ratelimit.{kind}_per_minute"]
@@ -97,9 +146,6 @@ def build_meter() -> Meter:
     return Meter(PriceTable.load(user_pricing_path()))
 
 
-SUMMARY_MODELS = {"anthropic": "claude-haiku-5-5"}  # cheap, and the same 1M window
-
-
 def build_context_manager(config: Config) -> ContextManager:
     provider = config["provider"]
     return ContextManager(
@@ -109,7 +155,7 @@ def build_context_manager(config: Config) -> ContextManager:
         trigger=config["context.trigger"],
         keep=config["context.keep_tool_results"],
         window_override=config["context.window"],
-        summary_model=config["context.summary_model"] or SUMMARY_MODELS.get(provider),
+        summary_model=role_chain(config, "summarise")[0].model,
     )
 
 
@@ -139,8 +185,12 @@ def build_agent(
     register_builtins(tools, root)
     if config["mcp.servers"]:
         McpManager(parse_servers(config["mcp.servers"]), root).attach(tools)
+    pool = ProviderPool(config, meter, tracer)
+    context = build_context_manager(config)
+    if context is not None:  # summaries go to the summarise role's models
+        context.summary_provider = pool.router("summarise")
     return Agent(
-        provider=build_provider(config, meter, tracer),
+        provider=pool.router("main"),
         model=config.model,
         tools=tools,
         system=(prompt or build_system_prompt(root)).render(),
@@ -150,7 +200,7 @@ def build_agent(
         show_thinking=config["show_thinking"],
         max_tokens=config["max_tokens"],
         permissions=build_policy(config, yolo),
-        context=build_context_manager(config),
+        context=context,
         budget=budget,
     )
 
