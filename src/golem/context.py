@@ -16,7 +16,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from importlib import resources
 from pathlib import Path
-from typing import Mapping
+from typing import TYPE_CHECKING, Mapping
+
+if TYPE_CHECKING:
+    from golem.memory import Memory
 
 INSTRUCTION_FILES = ("GOLEM.md", "AGENTS.md")  # AGENTS.md: the cross-tool convention
 MAX_INSTRUCTION_CHARS = 20_000  # per file
@@ -40,6 +43,7 @@ class SystemPrompt:
     base: str
     instructions: list[Instructions]
     environment: str
+    memory: str = ""  # golem.memory: notes from earlier sessions, framed as such
 
     def render(self) -> str:
         parts = [self.base]
@@ -53,6 +57,8 @@ class SystemPrompt:
                 body = ins.text + ("\n\n[truncated]" if ins.truncated else "")
                 section.append(f"## {ins.label}\n\n{body}")
             parts.append("\n\n".join(section))
+        if self.memory:
+            parts.append(self.memory)
         parts.append(self.environment)
         return "\n\n".join(parts)
 
@@ -150,8 +156,10 @@ def environment(root: Path, now: datetime | None = None, env: Mapping[str, str] 
     return "\n".join(lines)
 
 
-def build_system_prompt(root: Path, env: Mapping[str, str] = os.environ, now: datetime | None = None) -> SystemPrompt:
-    return SystemPrompt(base_prompt(), find_instructions(root, env), environment(root, now, env))
+def build_system_prompt(root: Path, env: Mapping[str, str] = os.environ, now: datetime | None = None,
+                        memory: Memory | None = None) -> SystemPrompt:
+    return SystemPrompt(base_prompt(), find_instructions(root, env), environment(root, now, env),
+                        memory.prompt_section() if memory else "")
 
 
 def describe_context(system: str, prompt: SystemPrompt | None = None) -> str:
@@ -166,6 +174,8 @@ def describe_context(system: str, prompt: SystemPrompt | None = None) -> str:
         else:
             lines.append("No instruction files found (GOLEM.md or AGENTS.md here or up to the repo root, "
                          "or ~/.config/golem/GOLEM.md).")
+        if prompt.memory:
+            lines.append(f"Memory: {len(prompt.memory):,} chars (see /memory or `golem memory`).")
     # A rough guide: about four characters a token for English and code.
     lines.append(f"{len(system):,} characters, roughly {len(system) // 4:,} tokens.")
     return "\n".join(lines)

@@ -79,6 +79,8 @@ SCHEMA: dict[str, Setting] = {
                           "else roles.main", project=False),
     "roles.summarise": Setting(list, [], "Summaries when the context fills up, then fallbacks; default roles.fast",
                                project=False),
+    "memory.enabled": Setting(bool, True, "Notes kept across sessions: the remember and recall tools, and the notes "
+                              "in the system prompt (see golem.memory)"),
     "router.cooldown": Setting(float, 300.0, "Seconds a model that failed or refused is passed over before trying it again"),
     "budget.run_dollars": Setting(float, None, "Most one prompt may spend, in dollars (--budget)"),
     "budget.run_tokens": Setting(int, None, "Most one prompt may spend, in tokens read for the first time or written"),

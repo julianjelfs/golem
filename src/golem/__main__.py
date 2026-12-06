@@ -31,7 +31,8 @@ from rich.console import Console
 
 from golem.agent import RunDone
 from golem.app import (
-    build_agent, build_budget, build_meter, build_tracer, new_conversation, resume_conversation, session_store,
+    build_agent, build_budget, build_memory, build_meter, build_tracer, new_conversation, resume_conversation,
+    session_store,
 )
 from golem.budget import BudgetError, BudgetGuard, limits_from
 from golem.sessions import Journal, SessionError
@@ -48,7 +49,7 @@ from golem.ui.approve import TerminalApprover
 from golem.ui.render import TurnRenderer
 from golem.ui.repl import Repl
 
-SUBCOMMANDS = ("config", "auth", "context", "sessions", "trace", "eval", "mcp")
+SUBCOMMANDS = ("config", "auth", "context", "sessions", "trace", "eval", "mcp", "memory")
 
 
 def _err(text: str) -> None:
@@ -96,10 +97,12 @@ def _run(args: argparse.Namespace) -> None:
     tracer = build_tracer(conversation) if args.trace or config["trace"] else None
     if tracer:
         _err(f"golem: tracing API traffic to {tracer.path}")
-    prompt = build_system_prompt(Path.cwd())
+    memory = build_memory(config, Path.cwd())
+    prompt = build_system_prompt(Path.cwd(), memory=memory)
     meter = build_meter()
     budget = build_budget(config, meter, args.budget, args.session_budget)
-    agent = build_agent(config, Path.cwd(), yolo=args.yolo, prompt=prompt, meter=meter, tracer=tracer, budget=budget)
+    agent = build_agent(config, Path.cwd(), yolo=args.yolo, prompt=prompt, meter=meter, tracer=tracer, budget=budget,
+                        memory=memory)
     if args.yolo:
         _err("golem: --yolo: tool calls run without asking (deny rules still apply)")
     if args.prompt is not None:
@@ -110,7 +113,7 @@ def _run(args: argparse.Namespace) -> None:
     else:
         repl = Repl(
             agent, Console(), prompt=prompt, meter=meter, conversation=conversation,
-            new_conversation=lambda: new_conversation(config, Path.cwd(), store), resumed=resumed,
+            new_conversation=lambda: new_conversation(config, Path.cwd(), store), resumed=resumed, memory=memory,
         )
         main = repl.run()
     _run_until_hung_up(_then_close(main, agent))
@@ -215,8 +218,26 @@ def _find_trace(ref: str) -> Path:
 
 def _context_command(argv: list[str]) -> None:
     argparse.ArgumentParser(prog="golem context", description="Show the assembled system prompt").parse_args(argv)
-    prompt = build_system_prompt(Path.cwd())
+    prompt = build_system_prompt(Path.cwd(), memory=build_memory(load_config(Path.cwd()), Path.cwd()))
     print(describe_context(prompt.render(), prompt))
+
+
+def _memory_command(argv: list[str]) -> None:
+    from golem.memory import edit
+
+    parser = argparse.ArgumentParser(prog="golem memory", description="Notes golem keeps across sessions")
+    parser.add_argument("action", nargs="?", choices=["show", "edit", "path"], default="show")
+    parser.add_argument("scope", nargs="?", choices=["project", "user"], default="project")
+    args = parser.parse_args(argv)
+    memory = build_memory(load_config(Path.cwd()), Path.cwd())
+    if memory is None:
+        sys.exit("golem memory: memory is off (memory.enabled = false)")
+    if args.action == "show":
+        print(memory.describe())
+    elif args.action == "path":
+        print(memory.path(args.scope))
+    elif problem := edit(memory.ensure(args.scope)):
+        sys.exit(problem)
 
 
 def _auth_command(argv: list[str]) -> None:
@@ -371,7 +392,7 @@ def _mcp_command(argv: list[str]) -> None:
 
 
 def _prompt_command(argv: list[str]) -> None:
-    parser = argparse.ArgumentParser(prog="golem", epilog="Also: golem sessions, golem config, golem context, golem auth")
+    parser = argparse.ArgumentParser(prog="golem", epilog="Also: golem sessions, golem config, golem context, golem memory, golem auth")
     parser.add_argument("prompt", nargs="?", help="omit for an interactive session")
     parser.add_argument("--provider", choices=["anthropic", "openai"])
     parser.add_argument("--model")
@@ -403,7 +424,7 @@ def main() -> None:
         if argv and argv[0] in SUBCOMMANDS:
             {"config": _config_command, "auth": _auth_command, "context": _context_command,
              "sessions": _sessions_command, "trace": _trace_command, "eval": _eval_command,
-             "mcp": _mcp_command}[argv[0]](argv[1:])
+             "mcp": _mcp_command, "memory": _memory_command}[argv[0]](argv[1:])
         else:
             _prompt_command(argv)
     except (BudgetError, ConfigError, CredentialError, EvalError, McpError, PricingError, SessionError) as e:

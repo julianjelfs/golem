@@ -15,6 +15,7 @@ from golem.context import SystemPrompt, build_system_prompt
 from golem.conversation import Conversation
 from golem.credentials import find_api_key, require_api_key
 from golem.mcp import McpManager, parse_servers
+from golem.memory import Memory
 from golem.permissions import PermissionPolicy
 from golem.pricing import Meter, MeteredProvider, PriceTable, user_pricing_path
 from golem.providers import (
@@ -169,6 +170,10 @@ def build_budget(config: Config, meter: Meter, run: str | None = None, session: 
     )
 
 
+def build_memory(config: Config, root: Path) -> Memory | None:
+    return Memory.for_root(root) if config["memory.enabled"] else None
+
+
 def build_agent(
     config: Config,
     root: Path,
@@ -177,12 +182,15 @@ def build_agent(
     meter: Meter | None = None,
     tracer: Tracer | None = None,
     budget: BudgetGuard | None = None,
+    memory: Memory | None = None,
 ) -> Agent:
     tools = ToolRegistry(
         timeout=config["tools.timeout"],
         max_output_chars=config["tools.max_output_chars"],
     )
     register_builtins(tools, root)
+    if memory is not None:
+        memory.register(tools)
     if config["mcp.servers"]:
         McpManager(parse_servers(config["mcp.servers"]), root).attach(tools)
     pool = ProviderPool(config, meter, tracer)
