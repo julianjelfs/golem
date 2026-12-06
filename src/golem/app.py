@@ -16,13 +16,24 @@ from golem.conversation import Conversation
 from golem.credentials import require_api_key
 from golem.permissions import PermissionPolicy
 from golem.pricing import Meter, MeteredProvider, PriceTable, user_pricing_path
-from golem.providers import AnthropicProvider, OpenAIProvider, RetryingProvider, RetryPolicy
+from golem.providers import (
+    AnthropicProvider,
+    OpenAIProvider,
+    RetryingProvider,
+    RetryPolicy,
+)
 from golem.providers.base import Provider
-from golem.sessions import SessionInfo, SessionStore, new_id, repair_loaded, sessions_dir
+from golem.ratelimit import RateLimitedProvider, RateLimiter
+from golem.sessions import (
+    SessionInfo,
+    SessionStore,
+    new_id,
+    repair_loaded,
+    sessions_dir,
+)
 from golem.tools import ToolRegistry
 from golem.trace import Tracer, TracingTransport, traces_dir
 from golem.window import ContextManager, ContextWindows, user_models_path
-
 
 
 def build_provider(config: Config, meter: Meter | None = None, tracer: Tracer | None = None) -> Provider:
@@ -41,6 +52,8 @@ def build_provider(config: Config, meter: Meter | None = None, tracer: Tracer | 
         )
     else:
         inner = OpenAIProvider(api_key=key, base_url=base_url, client=client)
+    if config["ratelimit.enabled"]:
+        inner = RateLimitedProvider(inner, build_limiter(config))
     if meter is not None:
         inner = MeteredProvider(inner, meter)  # inside the retries, so every attempt counts
     policy = RetryPolicy(
@@ -48,6 +61,26 @@ def build_provider(config: Config, meter: Meter | None = None, tracer: Tracer | 
         max_total_wait=config["retry.max_total_wait"],
     )
     return RetryingProvider(inner, policy)
+
+
+_LIMITERS: dict[str, RateLimiter] = {}
+
+
+def build_limiter(config: Config) -> RateLimiter:
+    """One per provider per process, so every call to it (subagents, summaries) shares one account."""
+    name = config["provider"]
+    if name not in _LIMITERS:
+        configured = {
+            kind: config[f"ratelimit.{kind}_per_minute"]
+            for kind in ("requests", "input_tokens", "output_tokens")
+            if config[f"ratelimit.{kind}_per_minute"]
+        }
+        _LIMITERS[name] = RateLimiter(
+            configured=configured,
+            max_concurrent=config["ratelimit.max_concurrent"] or None,
+            counts_cache_reads=name == "openai",
+        )
+    return _LIMITERS[name]
 
 
 def build_policy(config: Config, yolo: bool = False) -> PermissionPolicy:

@@ -31,6 +31,7 @@ from golem.messages import (
     ToolCall,
     ToolCallStart,
     ToolResult,
+    Waiting,
 )
 from golem.pricing import Meter, format_dollars
 from golem.redact import redact
@@ -204,6 +205,9 @@ class TurnRenderer:
             case Retrying(attempt=attempt, delay=delay, error=error):
                 self._line(Text(f"[attempt {attempt} failed: {type(error).__name__}; retrying in {delay:.1f}s]", style="dim yellow"))
                 self.status = "Waiting to retry"
+            case Waiting(seconds=seconds, reason=reason):
+                self._line(Text(f"[waiting {seconds:.0f}s to stay inside the rate limit: {reason}]", style="dim yellow"))
+                self.status = "Waiting for the rate limit"
             case MessageStop():
                 self._flush_text()
             case BudgetEvent(level=level, message=message):

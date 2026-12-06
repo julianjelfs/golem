@@ -31,6 +31,7 @@ src/golem/
   context.py          system prompt: prompts/system.md + GOLEM.md files + environment
   pricing.py          prices (pricing.toml) -> dollars, metered per call
   budget.py           spending limits per prompt and per session
+  ratelimit.py        staying inside the providers' rate limits, before they refuse
   sessions.py         saving conversations as they happen; resuming them
   trace.py            recording raw API traffic, and reading it back
   window.py           keeping long conversations inside the context window
@@ -264,6 +265,34 @@ Every stop reason gets handled, rather than just "tool calls or not":
 - **model_context_window_exceeded.** golem says so and stops. Any cut-off tool
   calls are answered so the history stays valid.
 - **Anything else.** golem names the unrecognised stop reason and stops.
+
+### Rate limits
+
+Retries cope with a 429 after the event. golem also tries not to provoke one.
+Providers limit requests and tokens per minute, per model, as token buckets
+that refill continuously. golem keeps matching buckets and holds a call back
+until it fits. That matters little with one conversation, but a lot once
+several calls run at once (subagents, batch work).
+
+- **The limits come from the response headers**, which report each limit and
+  what's left, for everyone on the API key. So nothing is hard-coded, and other
+  processes' use is noticed as soon as a reply arrives. Until the first reply,
+  the limits are whatever `ratelimit.*_per_minute` says, or unknown.
+- **`ratelimit.max_concurrent`** (8) covers the cold start. It caps how many
+  calls are in flight while the limits are still unknown.
+- **Input tokens are estimated before sending.** Anthropic doesn't count cache
+  reads against the input limit, so most of a long conversation's prompt is
+  free here. OpenAI counts it all. Rather than model either, golem scales its
+  estimate by what actually counted last time for that model.
+- **Output can't be known in advance**, and reserving `max_tokens` per call
+  would stall everything. golem reserves what calls to that model have
+  typically produced instead.
+- **Every call is settled against the usage reported afterwards.** An
+  underestimate is paid back by waiting longer next time.
+- **A 429 that gets through anyway** pauses every call to that model until the
+  server's retry-after.
+
+Waits over a second are shown. `ratelimit.enabled = false` turns it off.
 
 ### Prompt caching
 
