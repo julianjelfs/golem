@@ -13,10 +13,12 @@ from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from typing import AsyncIterator
 
+from golem.budget import BudgetEvent, BudgetGuard, note_for_model
 from golem.conversation import CANCELLED_TOOL, Conversation
 from golem.messages import (
     Message,
     MessageStop,
+    Text,
     Request,
     StopReason,
     StreamEvent,
@@ -42,7 +44,7 @@ class RunResult:
     messages: list[Message]
     usage: Usage
     turns: int
-    stop_reason: StopReason | str  # "max_turns" when we cut it off ourselves
+    stop_reason: StopReason | str  # "max_turns" or "budget" when we cut it off ourselves
 
     @property
     def text(self) -> str:
@@ -73,7 +75,7 @@ class RunDone:
     result: RunResult
 
 
-AgentEvent = StreamEvent | ToolStarted | ToolFinished | ToolDenied | RunDone | ContextEvent
+AgentEvent = StreamEvent | ToolStarted | ToolFinished | ToolDenied | RunDone | ContextEvent | BudgetEvent
 
 
 @dataclass
@@ -90,6 +92,8 @@ class Agent:
     approver: ApproverFn | None = None
     # Keeps the conversation inside the context window. None: nothing does.
     context: ContextManager | None = None
+    # Stops runs that spend too much. None: no limits.
+    budget: BudgetGuard | None = None
 
     async def run(self, prompt: str | list[Message] | Conversation) -> RunResult:
         async for event in self.stream(prompt):
@@ -111,13 +115,26 @@ class Agent:
             conversation = Conversation(list(prompt))
         messages = conversation.messages
         usage = Usage()
-        if self.context:
-            for event in await self.context.at_turn_start(
-                conversation, self.provider, self.model, self.system, self.tools.specs
-            ):
-                yield event
+        if self.budget:
+            self.budget.start_run()
 
         for turn in range(1, self.max_turns + 1):
+            if self.budget:
+                events = self.budget.check()
+                for event in events:
+                    yield event
+                if any(e.level == "stop" for e in events):
+                    # Between calls, so every tool call already has its result: the
+                    # history is valid, and the next prompt carries on from it.
+                    yield RunDone(RunResult(messages, usage, turn - 1, "budget"))
+                    return
+                self._tell_the_model(conversation, [e for e in events if e.level == "warn"])
+            if self.context and turn == 1:
+                # A summary costs money too, so only once the budget says we may.
+                for event in await self.context.at_turn_start(
+                    conversation, self.provider, self.model, self.system, self.tools.specs
+                ):
+                    yield event
             if self.context:
                 for event in self.context.before_call(conversation, self.model, self.system, self.tools.specs):
                     yield event
@@ -128,6 +145,7 @@ class Agent:
                 tools=self.tools.specs,
                 max_tokens=self.max_tokens,
                 server_clearing=self.context.server_clearing(self.model) if self.context else None,
+                task_budget=self.budget.task_budget_tokens() if self.budget else None,
             )
             response = None
             # aclosing: if our consumer abandons us mid-stream, close the provider's
@@ -183,6 +201,14 @@ class Agent:
                 )
 
         yield RunDone(RunResult(messages, usage, self.max_turns, "max_turns"))
+
+    @staticmethod
+    def _tell_the_model(conversation: Conversation, warnings: list[BudgetEvent]) -> None:
+        """Add a note to the message about to be sent: appended, so nothing already sent changes."""
+        last = conversation.messages[-1] if conversation.messages else None
+        if warnings and last is not None and last.role == "user":
+            notes = [Text(note_for_model(w)) for w in warnings]
+            conversation.replace_last(Message("user", [*last.content, *notes]))
 
     async def _authorise(self, call: ToolCall) -> str | None:
         """None if the call may run, otherwise the message to give the model."""

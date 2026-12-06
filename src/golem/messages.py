@@ -140,6 +140,9 @@ class Request:
     # compaction), using these instructions. The reply is one Opaque block that
     # must go first in every later request, in place of what it summarises.
     compact: str | None = None
+    # Tell the model it has this many tokens for the run, so it paces itself
+    # (Anthropic's task budgets). Advisory: golem's own budget still enforces.
+    task_budget: int | None = None
 
 
 @dataclass

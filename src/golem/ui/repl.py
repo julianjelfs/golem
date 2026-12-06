@@ -24,6 +24,7 @@ from rich.text import Text
 
 from golem.agent import Agent
 from golem.context import SystemPrompt, describe_context
+from golem.budget import BudgetError, Limits, parse_amount
 from golem.conversation import Conversation
 from golem.messages import MessageStop, ToolCall, ToolResult, Usage
 from golem.pricing import KINDS, Meter, cache_hit_rate, format_dollars
@@ -44,6 +45,7 @@ COMMANDS = {
     "/cost": "tokens and money spent this session, by model (also /usage)",
     "/permissions": "show permission rules, including this session's approvals",
     "/context": "show the system prompt, its sources, and how full the context window is",
+    "/budget": "show spending limits; /budget run|session AMOUNT|off sets one ($2, 200k)",
 }
 
 
@@ -184,6 +186,34 @@ class Repl:
             self._renderer = None
             self.last_tools = renderer.tool_results
 
+    def _budget_command(self, arg: str) -> None:
+        budget = self.agent.budget
+        if budget is None:
+            self.console.print(Text("Budgets need cost tracking, which is off here.", style="dim"))
+            return
+        if arg:
+            scope, _, amount = arg.partition(" ")
+            if scope not in ("run", "session") or not amount:
+                self.console.print(Text("Usage: /budget run|session AMOUNT|off, e.g. /budget run $2", style="yellow"))
+                return
+            if amount.strip() == "off":
+                limits = Limits()
+            else:
+                try:
+                    unit, value = parse_amount(amount)
+                except BudgetError as e:
+                    self.console.print(Text(str(e), style="yellow"))
+                    return
+                current = getattr(budget, scope)
+                limits = (Limits(current.tokens, value) if unit == "dollars" else Limits(int(value), current.dollars))
+            setattr(budget, scope, limits)
+        spent = budget.spent()
+        self.console.print(Text(
+            f"Per prompt: {budget.run.describe()}. Per session: {budget.session.describe()}.\n"
+            f"Spent this session: {format_dollars(spent.dollars)}, {spent.tokens:,} tokens "
+            "(read for the first time or written; cache reads count toward dollars only).",
+            style="dim"))
+
     def _gauge(self) -> str | None:
         if self.agent.context is None:
             return None
@@ -240,6 +270,8 @@ class Repl:
                             style="dim",
                         )
                     )
+            case "/budget":
+                self._budget_command(arg)
             case "/permissions":
                 self.console.print(Text(self.agent.permissions.describe(), style="dim"))
             case "/context":

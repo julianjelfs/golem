@@ -25,7 +25,11 @@ from pathlib import Path
 
 from rich.console import Console
 
-from golem.app import build_agent, build_meter, build_tracer, new_conversation, resume_conversation, session_store
+from golem.agent import RunDone
+from golem.app import (
+    build_agent, build_budget, build_meter, build_tracer, new_conversation, resume_conversation, session_store,
+)
+from golem.budget import BudgetError
 from golem.sessions import Journal, SessionError
 from golem.trace import read_trace, show, traces_dir
 from golem.config import ConfigError, load_config
@@ -56,11 +60,15 @@ async def _one_shot(agent, conversation, prompt: str, can_ask: bool, meter=None)
 
         agent.approver = TerminalApprover(chrome, PromptSession(), lambda: renderer)
     conversation.add_user_text(prompt)
+    stopped = False
     with renderer:
         async for event in agent.stream(conversation):
             renderer.handle(event)
+            stopped = stopped or (isinstance(event, RunDone) and event.result.stop_reason == "budget")
     if isinstance(conversation.journal, Journal) and conversation.journal.path.exists():
         _err(f"golem: session saved; continue with: golem --resume {conversation.journal.id}")
+    if stopped:
+        sys.exit(3)  # distinguishable from errors (1) and bad config (2) in scripts
 
 
 def _run(args: argparse.Namespace) -> None:
@@ -79,7 +87,8 @@ def _run(args: argparse.Namespace) -> None:
         _err(f"golem: tracing API traffic to {tracer.path}")
     prompt = build_system_prompt(Path.cwd())
     meter = build_meter()
-    agent = build_agent(config, Path.cwd(), yolo=args.yolo, prompt=prompt, meter=meter, tracer=tracer)
+    budget = build_budget(config, meter, args.budget, args.session_budget)
+    agent = build_agent(config, Path.cwd(), yolo=args.yolo, prompt=prompt, meter=meter, tracer=tracer, budget=budget)
     if args.yolo:
         _err("golem: --yolo: tool calls run without asking (deny rules still apply)")
     if args.prompt is not None:
@@ -218,6 +227,8 @@ def _prompt_command(argv: list[str]) -> None:
         "(to resume the latest and send a prompt: --resume latest \"prompt\")",
     )
     parser.add_argument("--trace", action="store_true", help="record every API request and response (see golem trace)")
+    parser.add_argument("--budget", metavar="AMOUNT", help="most one prompt may spend: dollars ($2) or tokens (200k)")
+    parser.add_argument("--session-budget", metavar="AMOUNT", help="most the whole session may spend: dollars or tokens")
     parser.add_argument(
         "--yolo",
         action="store_true",
@@ -237,7 +248,7 @@ def main() -> None:
              "sessions": _sessions_command, "trace": _trace_command}[argv[0]](argv[1:])
         else:
             _prompt_command(argv)
-    except (ConfigError, CredentialError, PricingError, SessionError) as e:
+    except (BudgetError, ConfigError, CredentialError, PricingError, SessionError) as e:
         _err(f"golem: {e}")
         sys.exit(2)
     except ProviderError as e:
