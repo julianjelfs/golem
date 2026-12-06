@@ -13,14 +13,21 @@ import re
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator
 
-from rich.console import Console, RenderableType
+from rich.console import Console, Group, RenderableType
 from rich.live import Live
 from rich.markdown import Markdown
 from rich.spinner import Spinner
 from rich.syntax import Syntax
 from rich.text import Text
 
-from golem.agent import LoopNotice, RunDone, ToolDenied, ToolFinished, ToolStarted
+from golem.agent import (
+    LoopNotice,
+    RunDone,
+    ToolDenied,
+    ToolFinished,
+    ToolProgress,
+    ToolStarted,
+)
 from golem.budget import BudgetEvent
 from golem.messages import (
     MessageStop,
@@ -104,6 +111,7 @@ class TurnRenderer:
         self._printed_blocks = False
         self._raw_at_line_start = True
         self._thinking = ""  # summarised reasoning, printed dimmed once the thinking block ends
+        self.progress: dict[str, str] = {}  # running tools' latest progress (subagents), by call id
 
     # --- lifecycle ---
 
@@ -189,10 +197,16 @@ class TurnRenderer:
             case ToolStarted(call=call):
                 self.announce(call)
                 self.status = f"Running {call.name}"
+            case ToolProgress(call=call, text=text):
+                # Only in the live region, replaced as it changes: a running subagent is one line, not a flood.
+                label = call.input.get("description") if isinstance(call.input.get("description"), str) else None
+                self.progress[call.id] = f"{call.name}{f' · {label}' if label else ''}: {text}"
             case ToolDenied(call=call, reason=reason):
+                self.progress.pop(call.id, None)
                 self.announce(call)
                 self._line(Text("  ⎿  " + _summarise_result(reason), style="red"))
             case ToolFinished(call=call, result=result):
+                self.progress.pop(call.id, None)
                 self.tool_results.append((call, result))
                 style = "red" if result.is_error else "dim"
                 self._line(Text("  ⎿  " + redact(_summarise_result(result.content)), style=style))
@@ -312,7 +326,11 @@ class TurnRenderer:
         if self.pending:
             return Markdown(self.pending)
         if self.status:
-            return Spinner("dots", Text(self.status, style="dim"))
+            spinner = Spinner("dots", Text(self.status, style="dim"))
+            if not self.progress:
+                return spinner
+            lines = [Text(f"  ↳ {line}", style="dim", no_wrap=True, overflow="ellipsis") for line in self.progress.values()]
+            return Group(spinner, *lines)
         return Text("")
 
     def _refresh(self) -> None:

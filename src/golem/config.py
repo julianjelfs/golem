@@ -79,6 +79,12 @@ SCHEMA: dict[str, Setting] = {
                           "else roles.main", project=False),
     "roles.summarise": Setting(list, [], "Summaries when the context fills up, then fallbacks; default roles.fast",
                                project=False),
+    "roles.subagent": Setting(list, [], "Subagents' research (the task tool), then fallbacks; default roles.fast",
+                              project=False),
+    "subagents.enabled": Setting(bool, True, "The task tool: research handed to subagents (see golem.subagents)"),
+    "subagents.max_parallel": Setting(int, 4, "Subagents running at once; more wait for a slot"),
+    "subagents.max_turns": Setting(int, 40, "Model calls one subagent may make"),
+    "subagents.timeout": Setting(float, 900.0, "Seconds one subagent may run"),
     "memory.enabled": Setting(bool, True, "Notes kept across sessions: the remember and recall tools, and the notes "
                               "in the system prompt (see golem.memory)"),
     "router.cooldown": Setting(float, 300.0, "Seconds a model that failed or refused is passed over before trying it again"),
