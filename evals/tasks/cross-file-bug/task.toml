@@ -1,0 +1,10 @@
+prompt = "The test for basket totals fails. Fix the bug; don't change the test."
+kind = "fix"
+
+[[check]]
+type = "command"
+run = "{python} -m pytest -q"
+
+[[check]]
+type = "unchanged"
+path = "tests/test_basket.py"

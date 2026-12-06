@@ -1,0 +1,19 @@
+prompt = "Which function in this project decides whether an email address is valid, which file is it in, and what does it return for an empty string? Answer in a sentence or two; don't change anything."
+kind = "question"
+solution_answer = "check_address in accounts/rules.py; it returns None for an empty string."
+
+[[check]]
+type = "answer"
+pattern = "check_address"
+
+[[check]]
+type = "answer"
+pattern = "rules\\.py"
+
+[[check]]
+type = "answer"
+pattern = "\\bNone\\b"
+
+[[check]]
+type = "unchanged"
+path = "**/*"

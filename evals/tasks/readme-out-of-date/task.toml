@@ -1,0 +1,16 @@
+prompt = "The usage example in README.md no longer matches the code. Update the README so the example is correct."
+kind = "docs"
+
+[[check]]
+type = "contains"
+path = "README.md"
+pattern = "slugify\\([^)]*max_length"
+
+[[check]]
+type = "lacks"
+path = "README.md"
+pattern = "slugify\\([^)]*limit"
+
+[[check]]
+type = "unchanged"
+path = "slug.py"
