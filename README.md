@@ -32,6 +32,7 @@ src/golem/
   pricing.py          prices (pricing.toml) -> dollars, metered per call
   budget.py           spending limits per prompt and per session
   ratelimit.py        staying inside the providers' rate limits, before they refuse
+  subagents.py        the task tool: research handed to a fresh agent, which returns only its report
   memory.py           notes kept across sessions: the remember and recall tools, /memory
   router.py           roles (main, fast, summarise) and falling back from one model to the next
   sessions.py         saving conversations as they happen; resuming them
@@ -272,6 +273,36 @@ Every stop reason gets handled, rather than just "tool calls or not":
 - **model_context_window_exceeded.** golem says so and stops. Any cut-off tool
   calls are answered so the history stays valid.
 - **Anything else.** golem names the unrecognised stop reason and stops.
+
+### Subagents
+
+Exploring a codebase fills the context with files the model only needed
+briefly. The `task` tool hands a research question to a subagent instead. The
+subagent is a fresh agent with its own conversation, and it returns only its
+final report, so the main context grows by a summary rather than by every file
+the subagent read.
+
+- **Read-only.** A subagent gets `list_dir`, `glob`, `grep` and `read_file`,
+  plus any other tool the main agent has that only reads (`recall`, read-only
+  MCP tools). It can't edit, run commands or start subagents of its own, and it
+  can't ask you anything. Your permission rules apply to it too, so a deny rule
+  still denies.
+- **A cheaper model by default.** Subagents use the `subagent` role, which
+  defaults to `fast` (Haiku 5.5 on Anthropic). Set `roles.subagent` to change
+  it; see [Models and fallbacks](#models-and-fallbacks).
+- **In parallel.** Several `task` calls in one response run at once, up to
+  `subagents.max_parallel` (4). They share the rate limiter with everything
+  else.
+- **Costs are the session's.** Subagent calls show in `/cost` under their
+  model, and count against the prompt's budget. If the budget runs out, the
+  subagent stops, and so does the main run.
+- **Progress without the flood.** While a subagent runs, the live area shows one
+  line for it: `↳ task · find callers: 7 tool calls · grep(parse_)`. The line
+  goes when it finishes, leaving the usual one-line result.
+- **Limits.** Each subagent gets at most `subagents.max_turns` (40) model calls
+  and `subagents.timeout` (900) seconds. If it stops early, its report says so.
+
+`subagents.enabled = false` removes the tool.
 
 ### Memory
 

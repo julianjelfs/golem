@@ -34,6 +34,7 @@ from golem.sessions import (
     repair_loaded,
     sessions_dir,
 )
+from golem.subagents import SharedBudget, Subagents, read_only_tools, subagent_prompt
 from golem.tools import ToolRegistry
 from golem.trace import Tracer, TracingTransport, traces_dir
 from golem.window import ContextManager, ContextWindows, user_models_path
@@ -52,6 +53,8 @@ def role_chain(config: Config, role: str) -> list[Target]:
         return listed
     if role == "fast":
         return [Target(default, FAST_MODELS[default])] if default in FAST_MODELS else role_chain(config, "main")
+    if role == "subagent":
+        return role_chain(config, "fast")
     if role == "summarise":
         if config["context.summary_model"]:
             return [parse_target(config["context.summary_model"], default)]
@@ -197,7 +200,7 @@ def build_agent(
     context = build_context_manager(config)
     if context is not None:  # summaries go to the summarise role's models
         context.summary_provider = pool.router("summarise")
-    return Agent(
+    agent = Agent(
         provider=pool.router("main"),
         model=config.model,
         tools=tools,
@@ -211,6 +214,33 @@ def build_agent(
         context=context,
         budget=budget,
     )
+    if config["subagents.enabled"]:
+        add_subagents(agent, config, root, pool)
+    return agent
+
+
+def add_subagents(agent: Agent, config: Config, root: Path, pool: ProviderPool) -> None:
+    """The task tool, building subagents that share the agent's providers, permission rules and budget."""
+    provider = pool.router("subagent")
+    model = role_chain(config, "subagent")[0].model
+
+    def make_tools() -> ToolRegistry:
+        own = ToolRegistry()
+        register_builtins(own, root)
+        return read_only_tools(agent.tools, own)
+
+    def make_agent(tools: ToolRegistry) -> Agent:
+        context = build_context_manager(config)
+        context.summary_provider = pool.router("summarise")
+        return Agent(
+            provider=provider, model=model, tools=tools, system=subagent_prompt(root),
+            max_turns=config["subagents.max_turns"], max_repeats=config["max_repeats"],
+            max_tokens=config["max_tokens"], permissions=agent.permissions, context=context,
+            budget=SharedBudget(agent.budget) if agent.budget else None,  # type: ignore[arg-type]
+        )
+
+    Subagents(make_agent, make_tools, max_parallel=config["subagents.max_parallel"],
+              timeout=config["subagents.timeout"]).register(agent.tools)
 
 
 def session_store() -> SessionStore:

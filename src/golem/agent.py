@@ -9,6 +9,7 @@ everything but the end.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
@@ -40,7 +41,7 @@ from golem.permissions import (
     declined_message,
 )
 from golem.providers.base import Provider, StreamIncomplete
-from golem.tools import ToolRegistry
+from golem.tools import PROGRESS, ToolRegistry
 from golem.window import ContextEvent, ContextManager
 
 
@@ -70,6 +71,14 @@ class ToolFinished:
 
 
 @dataclass(frozen=True)
+class ToolProgress:
+    """How a running tool is getting on (report_progress): for showing, not for the model."""
+
+    call: ToolCall
+    text: str
+
+
+@dataclass(frozen=True)
 class ToolDenied:
     """A tool call was refused (by a rule, or by the user) and will not run."""
 
@@ -90,7 +99,7 @@ class LoopNotice:
     message: str
 
 
-AgentEvent = StreamEvent | ToolStarted | ToolFinished | ToolDenied | RunDone | ContextEvent | BudgetEvent | LoopNotice
+AgentEvent = StreamEvent | ToolStarted | ToolProgress | ToolFinished | ToolDenied | RunDone | ContextEvent | BudgetEvent | LoopNotice
 
 _CUT_OFF = {
     StopReason.MAX_TOKENS: "the reply hit the output limit (max_tokens)",
@@ -400,17 +409,33 @@ class Agent:
         self.permissions.remember(tool, verdict, answer.approval)
         return None
 
-    async def _run_tools(self, calls: list[ToolCall]) -> AsyncIterator[ToolStarted | ToolFinished]:
+    async def _run_tools(self, calls: list[ToolCall]) -> AsyncIterator[ToolStarted | ToolProgress | ToolFinished]:
         """Run calls in parallel, reporting each as it finishes rather than all at the end."""
-        pending = {asyncio.create_task(self.tools.execute(c)): c for c in calls}
+        progress: asyncio.Queue[ToolProgress] = asyncio.Queue()
+        pending: dict[asyncio.Task, ToolCall] = {}
+        for call in calls:
+            # Each call gets its own progress sink, so report_progress() knows which call it is.
+            context = contextvars.copy_context()
+            context.run(PROGRESS.set, lambda text, call=call: progress.put_nowait(ToolProgress(call, text)))
+            pending[asyncio.create_task(self.tools.execute(call), context=context)] = call
+        news: asyncio.Task | None = None
         try:
             for call in calls:
                 yield ToolStarted(call)
             while pending:
-                done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                news = news or asyncio.ensure_future(progress.get())
+                done, _ = await asyncio.wait([*pending, news], return_when=asyncio.FIRST_COMPLETED)
+                if news in done:
+                    yield news.result()
+                    news = None
+                while not progress.empty():  # anything said before finishing comes before ToolFinished
+                    yield progress.get_nowait()
                 for task in done:
-                    yield ToolFinished(pending.pop(task), task.result())
+                    if task in pending:
+                        yield ToolFinished(pending.pop(task), task.result())
         finally:
+            if news is not None:
+                news.cancel()
             # If our consumer walks away (Ctrl-C, an exception), don't leave tools
             # running, and wait while they clean up (e.g. killing a process tree)
             # so the turn isn't over until they really have stopped.

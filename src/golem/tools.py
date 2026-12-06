@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import types
 from dataclasses import dataclass
@@ -11,6 +12,16 @@ from typing import Any, Awaitable, Callable, Union, get_args, get_origin, get_ty
 from golem.messages import ToolCall, ToolResult, ToolSpec
 
 _JSON_TYPES: dict[type, str] = {str: "string", int: "integer", float: "number", bool: "boolean"}
+
+
+# Set by the agent for each tool call it runs: where report_progress() sends its text.
+PROGRESS: contextvars.ContextVar[Callable[[str], None] | None] = contextvars.ContextVar("golem_progress", default=None)
+
+
+def report_progress(text: str) -> None:
+    """From inside a tool: say how it's getting on (shown while it runs). Does nothing outside a run."""
+    if (sink := PROGRESS.get()) is not None:
+        sink(text)
 
 
 def _schema_for(annotation: Any) -> dict[str, Any]:
