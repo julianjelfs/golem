@@ -21,6 +21,7 @@ from golem.pricing import Meter, MeteredProvider, PriceTable, user_pricing_path
 from golem.providers import (
     AnthropicProvider,
     OpenAIProvider,
+    OpenAIResponsesProvider,
     RetryingProvider,
     RetryPolicy,
 )
@@ -88,7 +89,8 @@ class ProviderPool:
                 fallbacks=None if config["providers.anthropic.fallbacks"] == "off" else config["providers.anthropic.fallbacks"],
             )
         else:
-            inner = OpenAIProvider(api_key=key, base_url=base_url, client=client)
+            api = OpenAIResponsesProvider if config["providers.openai.api"] == "responses" else OpenAIProvider
+            inner = api(api_key=key, base_url=base_url, client=client)
         if config["ratelimit.enabled"]:
             inner = RateLimitedProvider(inner, build_limiter(config, name))
         if self.meter is not None:
