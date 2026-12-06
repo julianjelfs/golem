@@ -32,6 +32,7 @@ src/golem/
   pricing.py          prices (pricing.toml) -> dollars, metered per call
   budget.py           spending limits per prompt and per session
   ratelimit.py        staying inside the providers' rate limits, before they refuse
+  memory.py           notes kept across sessions: the remember and recall tools, /memory
   router.py           roles (main, fast, summarise) and falling back from one model to the next
   sessions.py         saving conversations as they happen; resuming them
   trace.py            recording raw API traffic, and reading it back
@@ -63,7 +64,7 @@ Enter sends; Esc then Enter adds a newline. Ctrl-C cancels the running turn (the
 conversation carries on, and the model is told it was interrupted); Ctrl-D exits.
 `/help` lists commands: `/clear`, `/model` (with no argument: which models are
 answering and which are benched), `/tools` (full output of the last
-turn's tool calls), `/usage`, `/budget`, `/effort`.
+turn's tool calls), `/usage`, `/budget`, `/effort`, `/memory`.
 
 ## Configuration
 
@@ -271,6 +272,42 @@ Every stop reason gets handled, rather than just "tool calls or not":
 - **model_context_window_exceeded.** golem says so and stops. Any cut-off tool
   calls are answered so the history stays valid.
 - **Anything else.** golem names the unrecognised stop reason and stops.
+
+### Memory
+
+golem keeps notes across sessions, so you don't have to re-explain your
+preferences or the project's quirks every time. There are two plain markdown
+files:
+
+```
+~/.local/share/golem/memory/user.md                 about you: every project
+~/.local/share/golem/memory/projects/NAME-HASH.md   about one project (the repository, wherever you start golem in it)
+```
+
+- **The model decides what to keep.** `remember` saves one short, dated note,
+  such as a preference you stated, a correction you made, or how the tests
+  actually run here. `recall` reads a file back.
+- **Remembering asks first**, like any tool that changes something. A note is
+  in every later system prompt, so this is your chance to stop a bad one,
+  including one a web page or file talked the model into. To stop the asking,
+  add `allow = ["remember"]`, or `allow = ["remember(project)"]` for project
+  notes only.
+- **Each file goes into the system prompt whole** at the start of a session,
+  framed as background notes rather than instructions. Your instructions win
+  where they conflict. The prompt is fixed for the session (prompt caching),
+  so a note saved today shapes tomorrow's session; today's already has it in
+  the conversation. Past 20,000 characters a file, the oldest notes are left out
+  of the prompt and the model is told to suggest pruning.
+- **The files stay out of the project.** A repository can't plant notes in your
+  memory, and your notes don't end up committed. Anything the team should know
+  belongs in `GOLEM.md`.
+- **You can read and edit them:** `/memory` shows both files, and
+  `/memory edit [project|user]` opens one in `$VISUAL`/`$EDITOR`. `golem memory
+  [show|edit|path] [project|user]` does the same outside a session.
+  `memory.enabled = false` turns the whole thing off. Evals never use it.
+
+There's no retrieval or embeddings. Whole files fit in the prompt for a long
+time yet.
 
 ### Models and fallbacks
 

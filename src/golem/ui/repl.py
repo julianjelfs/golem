@@ -36,6 +36,8 @@ from golem.redact import redact
 from golem.sessions import Journal, SessionInfo
 from golem.ui.approve import TerminalApprover
 from golem.mcp import McpError
+from golem.memory import Memory
+from golem.memory import edit as edit_memory
 from golem.ui.render import TurnRenderer
 from golem.ui.terminal import no_echo
 from golem.window import describe as describe_window
@@ -51,6 +53,7 @@ COMMANDS = {
     "/context": "show the system prompt, its sources, and how full the context window is",
     "/budget": "show spending limits; /budget run|session AMOUNT|off sets one ($2, 200k)",
     "/effort [level]": "show or set how hard the model thinks and works: low, medium, high, xhigh, max",
+    "/memory": "notes kept across sessions; /memory edit [project|user] opens one in $EDITOR",
     "/mcp": "MCP servers: /mcp [restart|login|logout NAME], resources, prompts, prompt SERVER NAME a=b",
 }
 
@@ -93,8 +96,10 @@ class Repl:
         conversation: Conversation | None = None,
         new_conversation: Callable[[], Conversation] = Conversation,
         resumed: SessionInfo | None = None,
+        memory: Memory | None = None,
     ):
         self.prompt = prompt
+        self.memory = memory
         self.new_conversation = new_conversation
         self.resumed = resumed
         self.meter = meter
@@ -419,6 +424,8 @@ class Repl:
                 self._effort_command(arg)
             case "/permissions":
                 self.console.print(Text(self.agent.permissions.describe(), style="dim"))
+            case "/memory":
+                self._memory(arg)
             case "/context":
                 self.console.print(Text(describe_context(self.agent.system or "", self.prompt)))
                 if self.agent.context:
@@ -429,6 +436,30 @@ class Repl:
             case _:
                 self.console.print(Text(f"Unknown command {name}; /help lists them.", style="yellow"))
         return True
+
+
+    def _memory(self, arg: str) -> None:
+        if self.memory is None:
+            self.console.print(Text("Memory is off (memory.enabled = false).", style="dim"))
+            return
+        action, _, scope = arg.partition(" ")
+        if action == "edit":
+            scope = scope.strip() or "project"
+            try:
+                path = self.memory.ensure(scope)
+            except ValueError as e:
+                self.console.print(Text(str(e), style="yellow"))
+                return
+            if problem := edit_memory(path):
+                self.console.print(Text(problem, style="yellow"))
+            else:
+                self.console.print(Text("Saved. Changes reach the model from the next session.", style="dim"))
+        elif action:
+            self.console.print(Text("/memory, or /memory edit [project|user]", style="yellow"))
+        else:
+            self.console.print(Text(self.memory.describe()))
+            self.console.print(Text("The model saw these as they were when the session started; notes saved since "
+                                    "reach it from the next session.", style="dim"))
 
 
 def _percent(rate: float | None) -> str:
