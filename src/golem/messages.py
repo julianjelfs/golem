@@ -51,7 +51,24 @@ class Opaque:
     data: dict[str, Any]
 
 
-Block = Text | ToolCall | ToolResult | Opaque
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+
+
+@dataclass(frozen=True)
+class Effort:
+    """From here on, think and work at this level (one of EFFORT_LEVELS).
+
+    Kept in the history rather than on the request, at the start of the user
+    message it applies from, because changing a request-level setting part-way
+    through a conversation restarts the prompt cache. Anthropic models that
+    support it receive it as a per-message effort change; for other models and
+    providers the adapter sends the latest one as the request's setting.
+    """
+
+    level: str
+
+
+Block = Text | ToolCall | ToolResult | Opaque | Effort
 
 
 @dataclass
@@ -145,6 +162,18 @@ class Request:
     # Tell the model it has this many tokens for the run, so it paces itself
     # (Anthropic's task budgets). Advisory: golem's own budget still enforces.
     task_budget: int | None = None
+    # Ask for readable reasoning (Anthropic: thinking display "summarized"). Off,
+    # the model still thinks, and is billed the same; you just don't see it.
+    show_thinking: bool = False
+
+
+def current_effort(messages: list[Message]) -> str | None:
+    """The effort in force at the end of `messages`: the latest Effort block, or None for the default."""
+    for m in reversed(messages):
+        for b in reversed(m.content):
+            if isinstance(b, Effort):
+                return b.level
+    return None
 
 
 @dataclass(frozen=True)
@@ -180,6 +209,14 @@ class Response:
 #
 # Providers stream these. `index` identifies a block within the message being
 # built; it is stable for the life of the block but not necessarily contiguous.
+
+
+@dataclass(frozen=True)
+class ThinkingDelta:
+    """Readable reasoning, when the provider gives any (Anthropic's summarised thinking)."""
+
+    index: int
+    text: str
 
 
 @dataclass(frozen=True)
@@ -251,5 +288,6 @@ class UsageUpdate:
 
 
 StreamEvent = (
-    TextDelta | ToolCallStart | ToolCallDelta | BlockStop | MessageStop | Retrying | StreamReset | UsageUpdate
+    TextDelta | ThinkingDelta | ToolCallStart | ToolCallDelta | BlockStop | MessageStop | Retrying | StreamReset
+    | UsageUpdate
 )

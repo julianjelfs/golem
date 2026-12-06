@@ -10,6 +10,7 @@ import httpx
 
 from golem.messages import (
     BlockStop,
+    Effort,
     Fallback,
     Message,
     MessageStop,
@@ -21,12 +22,14 @@ from golem.messages import (
     StreamEvent,
     Text,
     TextDelta,
+    ThinkingDelta,
     ToolCall,
     ToolCallDelta,
     ToolCallStart,
     ToolResult,
     Usage,
     UsageUpdate,
+    current_effort,
 )
 from golem.providers.base import (
     ProviderError,
@@ -54,6 +57,20 @@ CONTEXT_EDITING_BETA = "context-management-2025-06-27"
 COMPACTION_BETA = "compact-2026-09-04"
 TASK_BUDGET_BETA = "task-budgets-2026-03-13"
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+EFFORT_BETA = "mid-conversation-output-config-2026-07-01"
+# Effort and thinking differ by model. From the model docs, 2026-12:
+# - these take an effort change part-way through a conversation (a system
+#   message in `messages`), which keeps the prompt cache; on the rest, changing
+#   the request's effort restarts it
+PER_MESSAGE_EFFORT = frozenset({
+    "claude-fable-5-2", "claude-mythos-5-2", "claude-fable-5-1", "claude-mythos-5-1",
+    "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+})
+# - these have no xhigh: the nearest below is used
+NO_XHIGH = frozenset({"claude-opus-4-6", "claude-sonnet-4-6"})
+# - these have neither effort nor adaptive thinking (they take a fixed thinking
+#   budget, which golem doesn't use)
+NO_EFFORT = frozenset({"claude-haiku-4-5"})
 # Models that take server-side refusal fallbacks. Others reject the parameter.
 FALLBACK_MODELS = frozenset({"claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5"})
 
@@ -73,6 +90,8 @@ def block_to_wire(block: Any) -> dict[str, Any] | None:
             }
         case Opaque(provider, data):
             return data if provider == NAME else None
+        case Effort():
+            return None  # sent as a message of its own, or as the request's effort
     raise TypeError(f"Unknown block: {block!r}")
 
 
@@ -93,17 +112,28 @@ def request_to_wire(
     That relies on everything before the breakpoint being byte-identical from
     one request to the next; see tests/test_caching.py.
     """
-    body: dict[str, Any] = {
-        "model": req.model,
-        "max_tokens": req.max_tokens,
-        "messages": [
-            {
-                "role": m.role,
-                "content": [w for b in m.content if (w := block_to_wire(b)) is not None],
-            }
-            for m in req.messages
-        ],
-    }
+    per_message = req.model in PER_MESSAGE_EFFORT
+    body: dict[str, Any] = {"model": req.model, "max_tokens": req.max_tokens, "messages": []}
+    for m in req.messages:
+        if per_message:
+            # Each change goes just before the message it applies from, as a system
+            # message of its own, and stays there on every later request.
+            body["messages"] += [
+                {"role": "system", "content": [], "output_config": {"effort": b.level}}
+                for b in m.content if isinstance(b, Effort)
+            ]
+        body["messages"].append(
+            {"role": m.role, "content": [w for b in m.content if (w := block_to_wire(b)) is not None]}
+        )
+    if req.model not in NO_EFFORT:
+        # Adaptive: the model decides how much to think, steered by effort. The
+        # only mode current models accept (a fixed budget_tokens is a 400), and
+        # the one some earlier models need asking for, or they don't think at all.
+        body["thinking"] = {"type": "adaptive"} | ({"display": "summarized"} if req.show_thinking else {})
+        level = current_effort(req.messages)
+        if level and not per_message:
+            # A change restarts the prompt cache here, but it's the only way.
+            output_config(body)["effort"] = "high" if level == "xhigh" and req.model in NO_XHIGH else level
     if req.system:
         if cache:
             body["system"] = [{"type": "text", "text": req.system, "cache_control": CACHE}]
@@ -124,7 +154,7 @@ def request_to_wire(
             "clear_at_least": {"type": "input_tokens", "value": c.clear_at_least},
         }]}
     if req.task_budget and req.compact is None:
-        body["output_config"] = {"task_budget": {"type": "tokens", "total": req.task_budget}}
+        output_config(body)["task_budget"] = {"type": "tokens", "total": req.task_budget}
     if req.compact is not None:
         body["compaction"] = {"type": "summarize"} | ({"instructions": req.compact} if req.compact else {})
     if uses_fallbacks(req, fallbacks):
@@ -132,6 +162,10 @@ def request_to_wire(
     if cache:
         _mark_last_block(body["messages"])
     return body
+
+
+def output_config(body: dict[str, Any]) -> dict[str, Any]:
+    return body.setdefault("output_config", {})
 
 
 def is_compaction(block: Any) -> bool:
@@ -158,6 +192,8 @@ def betas(req: Request, fallbacks: str | None = None) -> list[str]:
         out.append(COMPACTION_BETA)
     if req.task_budget and req.compact is None:
         out.append(TASK_BUDGET_BETA)
+    if req.model in PER_MESSAGE_EFFORT and any(isinstance(b, Effort) for m in req.messages for b in m.content):
+        out.append(EFFORT_BETA)
     return out
 
 
@@ -305,6 +341,9 @@ class _StreamState:
             case "input_json_delta":
                 self.json_parts[i].append(delta["partial_json"])
                 return [ToolCallDelta(i, delta["partial_json"])]
+            case "thinking_delta":
+                block["thinking"] = block.get("thinking", "") + delta["thinking"]
+                return [ThinkingDelta(i, delta["thinking"])] if delta["thinking"] else []
             case "citations_delta":
                 block.setdefault("citations", []).append(delta["citation"])
                 return []

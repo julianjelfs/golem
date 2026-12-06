@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-from golem.messages import Block, Message, Opaque, Text, ToolCall, ToolResult
+from golem.messages import Block, Effort, Message, Opaque, Text, ToolCall, ToolResult
 
 log = logging.getLogger(__name__)
 
@@ -55,6 +55,8 @@ def encode_block(block: Block) -> dict[str, Any]:
             return {"type": "tool_result", "tool_call_id": tool_call_id, "content": content, "is_error": is_error}
         case Opaque(provider, data):
             return {"type": "opaque", "provider": provider, "data": data}
+        case Effort(level):
+            return {"type": "effort", "level": level}
     raise TypeError(f"Can't save block {block!r}")
 
 
@@ -68,6 +70,8 @@ def decode_block(data: dict[str, Any]) -> Block:
             return ToolResult(data["tool_call_id"], data["content"], data.get("is_error", False))
         case "opaque":
             return Opaque(data["provider"], data["data"])
+        case "effort":
+            return Effort(data["level"])
     raise SessionError(f"Unknown block type {data.get('type')!r}")
 
 

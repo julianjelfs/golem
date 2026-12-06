@@ -39,6 +39,11 @@ SCHEMA: dict[str, Setting] = {
     "model": Setting(str, None, "Model ID; defaults per provider where there's a sensible default"),
     "max_tokens": Setting(int, 64000, "Output token limit per response"),
     "max_turns": Setting(int, 25, "Model calls per prompt before stopping (the REPL offers to carry on)"),
+    "effort": Setting(
+        str, None, "How hard the model thinks and works; unset is the model's default (/effort, --effort)",
+        choices=("low", "medium", "high", "xhigh", "max"),
+    ),
+    "show_thinking": Setting(bool, False, "Show the model's reasoning, summarised, where the provider gives it"),
     "max_repeats": Setting(
         int, 3, "Identical rounds of tool calls (same calls, same results) before the model is told; one more stops the run. 0: off"
     ),

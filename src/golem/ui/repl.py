@@ -26,9 +26,10 @@ from golem.agent import Agent, RunDone, RunResult
 from golem.context import SystemPrompt, describe_context
 from golem.budget import BudgetError, Limits, parse_amount
 from golem.conversation import Conversation
-from golem.messages import Message, MessageStop, StopReason, ToolCall, ToolResult, Usage
+from golem.messages import EFFORT_LEVELS, Message, MessageStop, StopReason, ToolCall, ToolResult, Usage, current_effort
 from golem.pricing import KINDS, Meter, cache_hit_rate, format_dollars
 from golem.providers import ProviderError
+from golem.providers.anthropic import PER_MESSAGE_EFFORT
 from golem.redact import redact
 from golem.sessions import Journal, SessionInfo
 from golem.ui.approve import TerminalApprover
@@ -46,6 +47,7 @@ COMMANDS = {
     "/permissions": "show permission rules, including this session's approvals",
     "/context": "show the system prompt, its sources, and how full the context window is",
     "/budget": "show spending limits; /budget run|session AMOUNT|off sets one ($2, 200k)",
+    "/effort [level]": "show or set how hard the model thinks and works: low, medium, high, xhigh, max",
 }
 
 
@@ -240,6 +242,22 @@ class Repl:
             self.console.print(Text("Your message has been taken out of the conversation, so it won't be sent "
                                     "again. Rephrase it, or try another model with /model.", style="dim"))
 
+    def _effort_command(self, arg: str) -> None:
+        if arg:
+            if arg not in EFFORT_LEVELS:
+                self.console.print(Text(f"Effort is one of {', '.join(EFFORT_LEVELS)}.", style="yellow"))
+                return
+            self.agent.effort = arg
+        now = current_effort(self.conversation.messages)
+        text = f"Effort: {self.agent.effort or 'the model default'}"
+        if self.agent.effort and self.agent.effort != now:
+            text += " from your next message"
+            if not (self.agent.provider.name == "anthropic" and self.agent.model in PER_MESSAGE_EFFORT) \
+                    and self.conversation.messages:
+                text += (". This model can only change it for the whole request, so the next one "
+                         "re-reads the conversation at the full, uncached price")
+        self.console.print(Text(text + ".", style="dim"))
+
     def _budget_command(self, arg: str) -> None:
         budget = self.agent.budget
         if budget is None:
@@ -328,6 +346,8 @@ class Repl:
                     )
             case "/budget":
                 self._budget_command(arg)
+            case "/effort":
+                self._effort_command(arg)
             case "/permissions":
                 self.console.print(Text(self.agent.permissions.describe(), style="dim"))
             case "/context":
