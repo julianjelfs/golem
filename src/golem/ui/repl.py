@@ -25,14 +25,15 @@ from rich.text import Text
 from golem.agent import Agent
 from golem.context import SystemPrompt, describe_context
 from golem.conversation import Conversation
-from golem.sessions import Journal, SessionInfo
 from golem.messages import MessageStop, ToolCall, ToolResult, Usage
-from golem.providers import ProviderError
 from golem.pricing import KINDS, Meter, cache_hit_rate, format_dollars
+from golem.providers import ProviderError
 from golem.redact import redact
+from golem.sessions import Journal, SessionInfo
 from golem.ui.approve import TerminalApprover
 from golem.ui.render import TurnRenderer
 from golem.ui.terminal import no_echo
+from golem.window import describe as describe_window
 
 COMMANDS = {
     "/help": "show this",
@@ -42,7 +43,7 @@ COMMANDS = {
     "/tools": "show the full output of the last turn's tool calls",
     "/cost": "tokens and money spent this session, by model (also /usage)",
     "/permissions": "show permission rules, including this session's approvals",
-    "/context": "show the system prompt and which instruction files went into it",
+    "/context": "show the system prompt, its sources, and how full the context window is",
 }
 
 
@@ -159,7 +160,7 @@ class Repl:
     async def turn(self, text: str) -> None:
         self.conversation.add_user_text(text)
         loop = asyncio.get_running_loop()
-        renderer = self._renderer = TurnRenderer(self.console, meter=self.meter)
+        renderer = self._renderer = TurnRenderer(self.console, meter=self.meter, gauge=self._gauge)
         try:
             with no_echo(), renderer:
                 self.current_task = asyncio.create_task(self._drive(renderer))
@@ -182,6 +183,11 @@ class Repl:
             self.current_task = None
             self._renderer = None
             self.last_tools = renderer.tool_results
+
+    def _gauge(self) -> str | None:
+        if self.agent.context is None:
+            return None
+        return self.agent.context.gauge(self.conversation.messages, self.agent.model, self.agent.system, self.agent.tools.specs)
 
     def _rearm_sigint(self) -> None:
         if self._sigint:
@@ -207,6 +213,8 @@ class Repl:
             case "/clear":
                 self._say_how_to_resume()
                 self.conversation = self.new_conversation()
+                if self.agent.context:
+                    self.agent.context.forget()
                 self.agent.tools.reset()  # e.g. which files the model has read
                 self.last_tools = []
                 self.console.print(Text("New conversation.", style="dim"))
@@ -236,6 +244,11 @@ class Repl:
                 self.console.print(Text(self.agent.permissions.describe(), style="dim"))
             case "/context":
                 self.console.print(Text(describe_context(self.agent.system or "", self.prompt)))
+                if self.agent.context:
+                    self.console.print()
+                    self.console.print(Text(describe_window(
+                        self.agent.context, self.conversation.messages, self.agent.model,
+                        self.agent.system, self.agent.tools.specs)))
             case _:
                 self.console.print(Text(f"Unknown command {name}; /help lists them.", style="yellow"))
         return True

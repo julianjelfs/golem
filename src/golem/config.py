@@ -48,6 +48,16 @@ SCHEMA: dict[str, Setting] = {
     ),
     "permissions.ask": Setting(list, [], "Rules for tool calls to ask about", merge=True),
     "permissions.deny": Setting(list, [], "Rules for tool calls to refuse", merge=True),
+    "context.strategy": Setting(
+        str, "auto", "How to keep long conversations inside the context window (see golem.window)",
+        choices=("auto", "server", "summarise", "clear", "off"),
+    ),
+    "context.trigger": Setting(int, 150_000, "Context size, in tokens, at which the strategy acts"),
+    "context.keep_tool_results": Setting(int, 4, "Most recent tool results never cleared"),
+    "context.window": Setting(int, None, "Override the model's context window, in tokens"),
+    "context.summary_model": Setting(
+        str, None, "Model that writes summaries (summarise strategy); default claude-haiku-5-5 on Anthropic, else the main model"
+    ),
     "trace": Setting(bool, False, "Record every API request and response (golem trace show)"),
     "sessions.save": Setting(bool, True, "Save conversations so they can be resumed (golem --resume)"),
     "providers.anthropic.prompt_caching": Setting(

@@ -4,8 +4,10 @@ Each session is a JSON Lines file under $XDG_DATA_HOME/golem/sessions (default
 ~/.local/share/golem/sessions). It's append-only: a header, then one record per
 change to the conversation. The conversation only ever changes in two ways,
 appending a message or replacing the last one (a user message gaining more
-text), so those are the two record types, and replaying them rebuilds it
-exactly. Each record is flushed as it's written, so killing golem loses at most
+text), so those are the main record types, and replaying them rebuilds it
+exactly. Context management can also replace the history wholesale (clearing
+old tool results, or summarising), recorded as a `rewrite` with the full new
+history; it's rare, so the file stays mostly appends. Each record is flushed as it's written, so killing golem loses at most
 what hadn't happened yet.
 
 Opaque blocks (Anthropic's thinking blocks and their signatures) are stored
@@ -118,6 +120,9 @@ class Journal:
     def replace_last(self, message: Message) -> None:
         self._write({"type": "replace_last", "message": encode_message(message)})
 
+    def rewrite(self, messages: list[Message]) -> None:
+        self._write({"type": "rewrite", "messages": [encode_message(m) for m in messages]})
+
     def _write(self, record: dict[str, Any]) -> None:
         if self.failed:
             return
@@ -182,6 +187,8 @@ def read_session(path: Path) -> tuple[dict[str, Any], list[Message]]:
                     if not messages:
                         raise SessionError("replace_last with no message to replace")
                     messages[-1] = decode_message(record["message"])
+                case "rewrite":
+                    messages = [decode_message(m) for m in record["messages"]]
                 case other:
                     raise SessionError(f"unknown record type {other!r}")
         except (KeyError, TypeError) as e:
