@@ -42,6 +42,8 @@ class RetryPolicy:
     max_delay: float = 60.0
     max_total_wait: float = 300.0  # give up rather than sleep beyond this, in total
     retry_mid_stream: bool = True
+    # Errors not worth retrying here, even if retryable: there's somewhere better to go (a fallback model).
+    give_up: Callable[[BaseException], bool] | None = None
     rng: random.Random = field(default_factory=random.Random, repr=False)
 
     def backoff(self, attempt: int) -> float:
@@ -85,6 +87,8 @@ class RetryingProvider:
                 return
             except Exception as e:  # noqa: BLE001 - filtered just below
                 if not is_retryable(e) or attempt == self.policy.max_attempts:
+                    raise
+                if self.policy.give_up is not None and self.policy.give_up(e):
                     raise
                 if emitted and not self.policy.retry_mid_stream:
                     raise

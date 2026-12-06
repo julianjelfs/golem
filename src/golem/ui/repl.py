@@ -44,7 +44,7 @@ COMMANDS = {
     "/help": "show this",
     "/exit": "leave (or Ctrl-D)",
     "/clear": "start a new conversation",
-    "/model [id]": "show or change the model",
+    "/model [id]": "show or change the model (provider:model for another provider), and the fallbacks",
     "/tools": "show the full output of the last turn's tool calls",
     "/cost": "tokens and money spent this session, by model (also /usage)",
     "/permissions": "show permission rules, including this session's approvals",
@@ -389,8 +389,12 @@ class Repl:
                 self.console.print(Text("New conversation.", style="dim"))
             case "/model":
                 if arg:
-                    self.agent.model = arg
+                    self.agent.model = arg  # provider:model to use another provider; the fallbacks stay
                 self.console.print(Text(f"Model: {self.agent.model}", style="dim"))
+                routes = [self.agent.provider, getattr(self.agent.context, "summary_provider", None)]
+                for router in routes:
+                    if hasattr(router, "describe"):
+                        self.console.print(Text(router.describe(), style="dim"))
             case "/tools":
                 if not self.last_tools:
                     self.console.print(Text("No tool calls in the last turn.", style="dim"))

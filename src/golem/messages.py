@@ -272,6 +272,7 @@ class StreamReset:
     """
 
     error: Exception
+    quiet: bool = False  # something else explains it (a ModelSwitch follows)
 
 
 @dataclass(frozen=True)
@@ -290,6 +291,16 @@ class RateLimitInfo:
     """
 
     limits: dict[str, Capacity]
+
+
+@dataclass(frozen=True)
+class ModelSwitch:
+    """Calls for a role go to another model now: a fallback, or back to the primary."""
+
+    role: str
+    from_model: str  # provider:model
+    to_model: str
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -315,5 +326,5 @@ class UsageUpdate:
 
 StreamEvent = (
     TextDelta | ThinkingDelta | ToolCallStart | ToolCallDelta | BlockStop | MessageStop | Retrying | StreamReset
-    | UsageUpdate | RateLimitInfo | Waiting
+    | UsageUpdate | RateLimitInfo | Waiting | ModelSwitch
 )

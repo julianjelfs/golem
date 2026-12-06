@@ -32,6 +32,7 @@ src/golem/
   pricing.py          prices (pricing.toml) -> dollars, metered per call
   budget.py           spending limits per prompt and per session
   ratelimit.py        staying inside the providers' rate limits, before they refuse
+  router.py           roles (main, fast, summarise) and falling back from one model to the next
   sessions.py         saving conversations as they happen; resuming them
   trace.py            recording raw API traffic, and reading it back
   window.py           keeping long conversations inside the context window
@@ -60,7 +61,8 @@ uv run golem mcp                         # start the configured MCP servers and 
 
 Enter sends; Esc then Enter adds a newline. Ctrl-C cancels the running turn (the
 conversation carries on, and the model is told it was interrupted); Ctrl-D exits.
-`/help` lists commands: `/clear`, `/model`, `/tools` (full output of the last
+`/help` lists commands: `/clear`, `/model` (with no argument: which models are
+answering and which are benched), `/tools` (full output of the last
 turn's tool calls), `/usage`, `/budget`, `/effort`.
 
 ## Configuration
@@ -141,7 +143,7 @@ When a conversation passes `context.trigger` (150,000 tokens by default), golem 
 according to `context.strategy`:
 
 - `summarise` (the default, via `auto`): at the start of the next turn, a cheap model
-  (`context.summary_model`, Haiku 5.5 on Anthropic) summarises the whole history, and the
+  (the `summarise` role: Haiku 5.5 on Anthropic; see [Models and fallbacks](#models-and-fallbacks)) summarises the whole history, and the
   conversation carries on from the summary alone. If a single turn grows past halfway to
   the window, old tool results are cleared to keep it inside.
 - `clear`: old tool results are replaced with a note saying how big they were, keeping the
@@ -269,6 +271,54 @@ Every stop reason gets handled, rather than just "tool calls or not":
 - **model_context_window_exceeded.** golem says so and stops. Any cut-off tool
   calls are answered so the history stays valid.
 - **Anything else.** golem names the unrecognised stop reason and stops.
+
+### Models and fallbacks
+
+Each call golem makes has a role, and each role is a chain of models: the one
+to use, then the ones to fall back to.
+
+```toml
+[roles]
+main = ["anthropic:claude-opus-5-5", "anthropic:claude-sonnet-5-5", "openai:gpt-6.2-sol"]
+fast = ["anthropic:claude-haiku-5-5"]
+summarise = ["claude-haiku-5-5"]   # no provider: the configured one
+```
+
+- `main` is the conversation. Its first entry is the model unless `model` (or
+  `--model`) says otherwise, in which case that goes first and the list supplies
+  the fallbacks.
+- `fast` is quick, cheap work. By default Haiku 5.5 on Anthropic, and the main
+  chain elsewhere.
+- `summarise` writes summaries when the context window fills. By default `fast`;
+  the older `context.summary_model` still works.
+
+Roles are user config only: a project can't send your conversation to another
+provider.
+
+A call falls back to the next model when the current one:
+
+- **can't be used at all**: a bad key (401/403), no such model (404), or no API
+  key configured for its provider. Passed over for the rest of the session.
+- **is overloaded** (529/503). With a fallback available, golem goes straight
+  away rather than spend minutes in retries. Passed over for `router.cooldown`
+  (300 seconds).
+- **keeps failing**: 5xx, 429 or network errors, once its own retries give up.
+  Passed over for the cooldown.
+- **refuses**. Passed over for the cooldown, since the same conversation would
+  probably be refused again.
+
+A 400 doesn't fall back. The request is wrong, and would be wrong anywhere.
+
+Every switch is shown, including the one back once the cooldown ends, because
+switching isn't free. The prompt cache belongs to the model, so the first call
+on the new one pays full price for the whole conversation. Anything the failed
+model had already written is withdrawn, and the fallback starts again. Anthropic
+thinking blocks are signed by the model that wrote them, so another model gets
+the conversation without them. `/cost` lists each model's calls separately,
+summaries included.
+
+There is no cleverer routing, by difficulty or learned cost. That can wait until
+the eval set shows it would help.
 
 ### Rate limits
 
