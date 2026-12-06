@@ -22,11 +22,11 @@ from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 
-from golem.agent import Agent
+from golem.agent import Agent, RunDone, RunResult
 from golem.context import SystemPrompt, describe_context
 from golem.budget import BudgetError, Limits, parse_amount
 from golem.conversation import Conversation
-from golem.messages import MessageStop, ToolCall, ToolResult, Usage
+from golem.messages import Message, MessageStop, StopReason, ToolCall, ToolResult, Usage
 from golem.pricing import KINDS, Meter, cache_hit_rate, format_dollars
 from golem.providers import ProviderError
 from golem.redact import redact
@@ -47,6 +47,11 @@ COMMANDS = {
     "/context": "show the system prompt, its sources, and how full the context window is",
     "/budget": "show spending limits; /budget run|session AMOUNT|off sets one ($2, 200k)",
 }
+
+
+# Sent when you ask for a cut-off reply to be continued. Prefilling the reply
+# would be neater, but current Anthropic models don't allow it.
+CONTINUE = "[Your last reply was cut off by the output limit. Carry on from exactly where it stopped, without repeating anything.]"
 
 
 class Prompter(Protocol):
@@ -91,10 +96,11 @@ class Repl:
         self.console = console
         self.prompter = prompter or make_prompt_session()
         self._renderer: TurnRenderer | None = None
+        # A separate prompt session for yes/no questions, so "y" and "n" don't fill the input history.
+        self.questions = approval_prompter or PromptSession()
         if agent.approver is None:
-            # A separate prompt session, so "y" and "n" don't fill the input history.
             agent.approver = TerminalApprover(
-                console, _Rearming(approval_prompter or PromptSession(), self._rearm_sigint), lambda: self._renderer
+                console, _Rearming(self.questions, self._rearm_sigint), lambda: self._renderer
             )
         self._sigint: _on_sigint | None = None
         self.conversation = conversation if conversation is not None else new_conversation()
@@ -160,12 +166,29 @@ class Repl:
             await self.turn(line)
 
     async def turn(self, text: str) -> None:
+        before = list(self.conversation.messages)
         self.conversation.add_user_text(text)
+        sent = list(self.conversation.messages)
+        continuing = False
+        while (result := await self._run(continuing)) is not None:
+            if result.stop_reason is StopReason.REFUSAL:
+                self._forget_refused_prompt(before, sent)
+                return
+            question = self._offer_to_continue(result)
+            if question is None or not await self._confirm(question):
+                return
+            if result.stop_reason is StopReason.MAX_TOKENS:
+                self.conversation.add_user_text(CONTINUE)
+            continuing = True
+
+    async def _run(self, continuing: bool) -> RunResult | None:
+        """One run of the agent. None if it was cancelled or failed."""
         loop = asyncio.get_running_loop()
         renderer = self._renderer = TurnRenderer(self.console, meter=self.meter, gauge=self._gauge)
+        self._result = None
         try:
             with no_echo(), renderer:
-                self.current_task = asyncio.create_task(self._drive(renderer))
+                self.current_task = asyncio.create_task(self._drive(renderer, continuing))
                 self._sigint = _on_sigint(loop, self.current_task.cancel)
                 try:
                     await self.current_task
@@ -178,13 +201,44 @@ class Repl:
             if task and task.cancelling():
                 raise  # we're being cancelled ourselves (e.g. the terminal closed), not just the turn
             renderer.cancelled()
+            return None
         except (ProviderError, httpx.TransportError) as e:
             self.conversation.repair(note=None)
             renderer.error(f"Request failed: {e}. Your message is kept; send another to retry.")
+            return None
         finally:
             self.current_task = None
             self._renderer = None
             self.last_tools = renderer.tool_results
+        return self._result
+
+    def _offer_to_continue(self, result: RunResult) -> str | None:
+        if result.stop_reason == "max_turns":
+            n = self.agent.max_turns
+            return f"That's {n} model calls, the most for one prompt (max_turns). Carry on for another {n}?"
+        if result.stop_reason is StopReason.MAX_TOKENS:
+            return f"The reply was cut off at the output limit ({self.agent.max_tokens:,} tokens). Continue it?"
+        return None
+
+    async def _confirm(self, question: str) -> bool:
+        try:
+            answer = await self.questions.prompt_async(f"{question} [y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            return False
+        return answer.strip().lower() in ("y", "yes")
+
+    def _forget_refused_prompt(self, before: list[Message], sent: list[Message]) -> None:
+        """If the very first reply to a prompt was declined, take the prompt back out.
+
+        Otherwise it stays at the end of the history, and the next thing you type
+        is sent along with it, to be declined again. Only when nothing else has
+        changed since it was added: taking back the last message is safe, where
+        rewriting earlier ones would not be.
+        """
+        if self.conversation.messages == sent:
+            self.conversation.rewrite(before)
+            self.console.print(Text("Your message has been taken out of the conversation, so it won't be sent "
+                                    "again. Rephrase it, or try another model with /model.", style="dim"))
 
     def _budget_command(self, arg: str) -> None:
         budget = self.agent.budget
@@ -223,8 +277,10 @@ class Repl:
         if self._sigint:
             self._sigint.install()
 
-    async def _drive(self, renderer: TurnRenderer) -> None:
-        async for event in self.agent.stream(self.conversation):
+    async def _drive(self, renderer: TurnRenderer, continuing: bool = False) -> None:
+        async for event in self.agent.stream(self.conversation, continuing=continuing):
+            if isinstance(event, RunDone):
+                self._result = event.result
             if isinstance(event, MessageStop):
                 # Counted per response, so cancelled turns still count what was spent.
                 self.usage += event.response.usage

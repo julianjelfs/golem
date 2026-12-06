@@ -9,6 +9,7 @@ everything but the end.
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from typing import AsyncIterator
@@ -18,10 +19,12 @@ from golem.conversation import CANCELLED_TOOL, Conversation
 from golem.messages import (
     Message,
     MessageStop,
-    Text,
+    Refusal,
     Request,
+    Response,
     StopReason,
     StreamEvent,
+    Text,
     ToolCall,
     ToolResult,
     Usage,
@@ -44,7 +47,9 @@ class RunResult:
     messages: list[Message]
     usage: Usage
     turns: int
-    stop_reason: StopReason | str  # "max_turns" or "budget" when we cut it off ourselves
+    # A StopReason, or ours: "max_turns", "budget", "repeating" when golem stopped it
+    stop_reason: StopReason | str
+    refusal: Refusal | None = None  # why, when stop_reason is REFUSAL
 
     @property
     def text(self) -> str:
@@ -75,7 +80,72 @@ class RunDone:
     result: RunResult
 
 
-AgentEvent = StreamEvent | ToolStarted | ToolFinished | ToolDenied | RunDone | ContextEvent | BudgetEvent
+@dataclass(frozen=True)
+class LoopNotice:
+    """Something about how the run is going that the user should know about."""
+
+    kind: str  # fallback | refusal | truncated | repeating | paused | context_window | unknown_stop
+    message: str
+
+
+AgentEvent = StreamEvent | ToolStarted | ToolFinished | ToolDenied | RunDone | ContextEvent | BudgetEvent | LoopNotice
+
+_CUT_OFF = {
+    StopReason.MAX_TOKENS: "the reply hit the output limit (max_tokens)",
+    StopReason.CONTEXT_WINDOW: "the conversation filled the context window",
+}
+
+REPEAT_NOTE = (
+    "[golem: You've made the same tool call{s} with the same arguments {n} times in a row, and got the same "
+    "result each time. Doing it again won't change that. Try a different approach, or stop and tell the user "
+    "what's blocking you. If you repeat it once more, the run will be stopped.]"
+)
+
+
+@dataclass
+class Repeats:
+    """Counts rounds of tool calls that are identical to the one before: same calls, same results.
+
+    The results matter: polling something until it changes is fine, and so is
+    re-reading a file that's been edited. Getting the same failure back for the
+    same call is a loop. At `limit` the model is told; one more and it's stopped.
+    """
+
+    limit: int
+    count: int = 0
+    _last: object = None
+    _calls: int = 0
+
+    def see(self, calls: list[ToolCall], results: list[ToolResult | None]) -> str | None:
+        signature = tuple(
+            (c.name, json.dumps(c.input, sort_keys=True, default=str), r.content if r else None, r.is_error if r else None)
+            for c, r in zip(calls, results)
+        )
+        self.count = self.count + 1 if signature == self._last else 1
+        self._last, self._calls = signature, len(calls)
+        if self.limit <= 0:
+            return None
+        if self.count == self.limit:
+            return "nudge"
+        if self.count > self.limit:
+            return "stop"
+        return None
+
+    def note(self) -> str:
+        return REPEAT_NOTE.format(s="s" if self._calls > 1 else "", n=self.count)
+
+
+def describe_refusal(response: Response, partial: bool = False) -> str:
+    r = response.refusal or Refusal()
+    text = f"{response.model or 'The model'} declined"
+    text += f" (category: {r.category})." if r.category else "."
+    if r.explanation:
+        text += f" {r.explanation}"
+    if partial:
+        text += " What it had written so far has been discarded."
+    if r.recommended_model:
+        text += f" It suggests trying {r.recommended_model} (/model {r.recommended_model})."
+    return text
 
 
 @dataclass
@@ -94,6 +164,11 @@ class Agent:
     context: ContextManager | None = None
     # Stops runs that spend too much. None: no limits.
     budget: BudgetGuard | None = None
+    # Identical rounds of tool calls (same calls, same results) before the model
+    # is told it's going round in circles; one more and the run stops. 0: off.
+    max_repeats: int = 3
+    # Server-side tool loops paused in a row before giving up.
+    max_pauses: int = 5
 
     async def run(self, prompt: str | list[Message] | Conversation) -> RunResult:
         async for event in self.stream(prompt):
@@ -101,11 +176,14 @@ class Agent:
                 return event.result
         raise AssertionError("Agent.stream ended without RunDone")
 
-    async def stream(self, prompt: str | list[Message] | Conversation) -> AsyncIterator[AgentEvent]:
+    async def stream(
+        self, prompt: str | list[Message] | Conversation, *, continuing: bool = False
+    ) -> AsyncIterator[AgentEvent]:
         """Run until the model stops asking for tools.
 
         Given a Conversation, it is updated in place as the run goes, so if the
         run is cancelled the caller still has everything that completed.
+        `continuing` carries on a run that stopped at max_turns: same run budget.
         """
         if isinstance(prompt, Conversation):
             conversation = prompt
@@ -115,8 +193,13 @@ class Agent:
             conversation = Conversation(list(prompt))
         messages = conversation.messages
         usage = Usage()
-        if self.budget:
+        if self.budget and not continuing:
             self.budget.start_run()
+        repeats = Repeats(self.max_repeats)
+        pauses = 0
+
+        def done(turns: int, stop: StopReason | str, refusal: Refusal | None = None) -> RunDone:
+            return RunDone(RunResult(messages, usage, turns, stop, refusal))
 
         for turn in range(1, self.max_turns + 1):
             if self.budget:
@@ -126,10 +209,10 @@ class Agent:
                 if any(e.level == "stop" for e in events):
                     # Between calls, so every tool call already has its result: the
                     # history is valid, and the next prompt carries on from it.
-                    yield RunDone(RunResult(messages, usage, turn - 1, "budget"))
+                    yield done(turn - 1, "budget")
                     return
                 self._tell_the_model(conversation, [e for e in events if e.level == "warn"])
-            if self.context and turn == 1:
+            if self.context and turn == 1 and not continuing:
                 # A summary costs money too, so only once the budget says we may.
                 for event in await self.context.at_turn_start(
                     conversation, self.provider, self.model, self.system, self.tools.specs
@@ -159,16 +242,58 @@ class Agent:
                 raise StreamIncomplete(self.provider.name, "stream ended without MessageStop")
 
             usage += response.usage
+            for fallback in response.fallbacks:
+                yield LoopNotice("fallback", f"{fallback.from_model} declined; {fallback.to_model} answered instead.")
+            stop = response.stop_reason
+
+            if stop is StopReason.REFUSAL:
+                # Not added to the history. A reply declined part-way is unfinished
+                # and shouldn't be built on; removing the last message is safe even
+                # where thinking is tied to the history (nothing after it changes).
+                yield LoopNotice("refusal", describe_refusal(response, partial=bool(response.message.content)))
+                yield done(turn, stop, response.refusal)
+                return
+
             conversation.append(response.message)
             if self.context:
                 for event in self.context.observe(messages, response):
                     yield event
 
+            if stop is StopReason.PAUSE_TURN:
+                # A server-side tool loop paused. Sending the reply back as it is
+                # resumes it: no tool results, no "continue" from us.
+                pauses += 1
+                if pauses > self.max_pauses:
+                    yield LoopNotice("paused", f"The model paused {pauses} times in a row; stopping.")
+                    yield done(turn, stop)
+                    return
+                continue
+            pauses = 0
+
             calls = response.message.tool_calls
             # Check the stop reason before running anything: a call cut off by
             # max_tokens may have truncated arguments.
-            if response.stop_reason is not StopReason.TOOL_USE or not calls:
-                yield RunDone(RunResult(messages, usage, turn, response.stop_reason))
+            if stop is not StopReason.TOOL_USE or not calls:
+                if calls:
+                    # Unanswered calls make the history invalid, so answer them.
+                    why = _CUT_OFF.get(stop, f"the reply ended with stop reason {response.raw_stop_reason!r}")
+                    conversation.append(Message("user", [
+                        ToolResult(c.id, f"Not run: {why} before this call was complete, so its arguments may "
+                                         "be incomplete. If you still need it, make it again, smaller if you can "
+                                         "(e.g. write a large file in parts).", is_error=True)
+                        for c in calls
+                    ]))
+                    if stop is StopReason.MAX_TOKENS:
+                        yield LoopNotice("truncated", f"The reply hit max_tokens ({self.max_tokens:,}) part-way "
+                                         "through a tool call. It wasn't run, and the model has been told.")
+                        continue  # it can try again
+                if stop is StopReason.CONTEXT_WINDOW:
+                    yield LoopNotice("context_window", "The conversation filled the model's context window "
+                                     "part-way through a reply. /context shows what's using it; /clear starts afresh.")
+                elif stop is StopReason.OTHER:
+                    yield LoopNotice("unknown_stop", "The model stopped for a reason golem doesn't know: "
+                                     f"{response.raw_stop_reason or 'none given'!r}.")
+                yield done(turn, stop)
                 return
 
             results: dict[str, ToolResult] = {}
@@ -200,7 +325,20 @@ class Agent:
                     )
                 )
 
-        yield RunDone(RunResult(messages, usage, self.max_turns, "max_turns"))
+            match repeats.see(calls, [results.get(c.id) for c in calls]):
+                case "nudge":
+                    last = messages[-1]  # not sent yet, so adding to it changes nothing the model has seen
+                    conversation.replace_last(Message("user", [*last.content, Text(repeats.note())]))
+                    yield LoopNotice("repeating", f"The same tool call{'s' if len(calls) > 1 else ''} "
+                                     f"and result {repeats.count} times in a row. The model has been told to "
+                                     "try something else.")
+                case "stop":
+                    yield LoopNotice("repeating", f"The same tool call{'s' if len(calls) > 1 else ''} and "
+                                     f"result {repeats.count} times in a row, after being told. Stopped.")
+                    yield done(turn, "repeating")
+                    return
+
+        yield done(self.max_turns, "max_turns")
 
     @staticmethod
     def _tell_the_model(conversation: Conversation, warnings: list[BudgetEvent]) -> None:

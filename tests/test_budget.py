@@ -46,10 +46,13 @@ def _loop(n):
 def _tools():
     tools = ToolRegistry()
 
+    seen = []
+
     @tools.tool
     def again() -> str:
         """Loop forever."""
-        return "again"
+        seen.append(1)
+        return f"again ({len(seen)})"  # different each time, or the repeat guard stops it first
 
     return tools
 

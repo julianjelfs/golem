@@ -10,9 +10,11 @@ import httpx
 
 from golem.messages import (
     BlockStop,
+    Fallback,
     Message,
     MessageStop,
     Opaque,
+    Refusal,
     Request,
     Response,
     StopReason,
@@ -43,12 +45,17 @@ _STOP_REASONS = {
     "tool_use": StopReason.TOOL_USE,
     "max_tokens": StopReason.MAX_TOKENS,
     "refusal": StopReason.REFUSAL,
+    "pause_turn": StopReason.PAUSE_TURN,
+    "model_context_window_exceeded": StopReason.CONTEXT_WINDOW,
     "compaction": StopReason.COMPACTION,
 }
 
 CONTEXT_EDITING_BETA = "context-management-2025-06-27"
 COMPACTION_BETA = "compact-2026-09-04"
 TASK_BUDGET_BETA = "task-budgets-2026-03-13"
+FALLBACK_BETA = "server-side-fallback-2026-07-01"
+# Models that take server-side refusal fallbacks. Others reject the parameter.
+FALLBACK_MODELS = frozenset({"claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5"})
 
 
 def block_to_wire(block: Any) -> dict[str, Any] | None:
@@ -72,7 +79,9 @@ def block_to_wire(block: Any) -> dict[str, Any] | None:
 CACHE = {"type": "ephemeral"}  # the default 5-minute lifetime, refreshed by every read
 
 
-def request_to_wire(req: Request, eager_input_streaming: bool = False, cache: bool = False) -> dict[str, Any]:
+def request_to_wire(
+    req: Request, eager_input_streaming: bool = False, cache: bool = False, fallbacks: str | None = None
+) -> dict[str, Any]:
     """The Messages API body for `req`.
 
     With `cache`, two cache breakpoints: one at the end of the system prompt and
@@ -118,6 +127,8 @@ def request_to_wire(req: Request, eager_input_streaming: bool = False, cache: bo
         body["output_config"] = {"task_budget": {"type": "tokens", "total": req.task_budget}}
     if req.compact is not None:
         body["compaction"] = {"type": "summarize"} | ({"instructions": req.compact} if req.compact else {})
+    if uses_fallbacks(req, fallbacks):
+        body["fallbacks"] = fallbacks
     if cache:
         _mark_last_block(body["messages"])
     return body
@@ -127,9 +138,20 @@ def is_compaction(block: Any) -> bool:
     return isinstance(block, Opaque) and block.provider == NAME and block.data.get("type") == "compaction"
 
 
-def betas(req: Request) -> list[str]:
+def uses_fallbacks(req: Request, fallbacks: str | None) -> bool:
+    """Whether to ask for server-side fallbacks: if configured, the model takes them, and it's an ordinary call."""
+    return bool(fallbacks) and req.model in FALLBACK_MODELS and req.compact is None
+
+
+def betas(req: Request, fallbacks: str | None = None) -> list[str]:
     """Beta features the request uses. A compaction block needs its beta on every request that carries it."""
     out = []
+    carries_fallback = any(
+        isinstance(b, Opaque) and b.provider == NAME and b.data.get("type") == "fallback"
+        for m in req.messages for b in m.content
+    )
+    if uses_fallbacks(req, fallbacks) or carries_fallback:
+        out.append(FALLBACK_BETA)
     if req.server_clearing and not req.compact:
         out.append(CONTEXT_EDITING_BETA)
     if req.compact is not None or any(is_compaction(b) for m in req.messages for b in m.content):
@@ -175,13 +197,51 @@ def usage_from_wire(u: dict[str, Any]) -> Usage:
 
 
 def response_from_wire(data: dict[str, Any]) -> Response:
+    raw_stop = data.get("stop_reason") or ""
+    stop = _STOP_REASONS.get(raw_stop, StopReason.OTHER)
+    details = data.get("stop_details") or {}
+    content = data.get("content", [])
+    fallbacks = [
+        Fallback((b.get("from") or {}).get("model", "?"), (b.get("to") or {}).get("model", "?"))
+        for b in content if b.get("type") == "fallback"
+    ]
     return Response(
-        message=Message("assistant", [block_from_wire(b) for b in data.get("content", [])]),
-        stop_reason=_STOP_REASONS.get(data.get("stop_reason") or "", StopReason.OTHER),
+        message=Message("assistant", [block_from_wire(b) for b in _echoable(content)]),
+        stop_reason=stop,
         usage=usage_from_wire(data.get("usage") or {}),
         model=data.get("model", ""),
         raw=data,
+        raw_stop_reason=raw_stop,
+        refusal=Refusal(details.get("category"), details.get("explanation"), details.get("recommended_model"))
+        if stop is StopReason.REFUSAL else None,
+        fallbacks=fallbacks,
     )
+
+
+def _echoable(content: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The blocks that may be sent back, after a model declined part-way and another took over.
+
+    The declined model's partial text stays, and so does each `fallback` block,
+    exactly where it was: the API uses its position. But thinking, tool calls,
+    and server tool calls without their results from before the last switch
+    must not be echoed back: the API rejects them. The declined model's tool
+    calls were never going to run anyway.
+    """
+    last = max((i for i, b in enumerate(content) if b.get("type") == "fallback"), default=-1)
+    if last < 0:
+        return content
+    results = {b.get("tool_use_id") for b in content if b.get("type", "").endswith("_tool_result")}
+    keep = []
+    for i, b in enumerate(content):
+        kind = b.get("type", "")
+        if i < last and not (
+            kind in ("text", "fallback")
+            or kind.endswith("_tool_result")
+            or (kind == "server_tool_use" and b.get("id") in results)
+        ):
+            continue
+        keep.append(b)
+    return keep
 
 
 class _StreamState:
@@ -280,8 +340,12 @@ class AnthropicProvider:
         timeout: float = 600.0,
         eager_input_streaming: bool = True,
         prompt_caching: bool = True,
+        fallbacks: str | None = None,
     ):
         self._cache = prompt_caching
+        # Server-side refusal fallbacks: "default" lets the API pick a model to
+        # answer, by refusal category, when the one asked declines. None: off.
+        self._fallbacks = fallbacks
         # Stream tool inputs as they're generated rather than buffering them
         # server-side; matters when the input is a whole file for write_file.
         # The API stops validating them, which our tool layer already does.
@@ -291,13 +355,13 @@ class AnthropicProvider:
         self._client = client or httpx.AsyncClient(timeout=timeout)
 
     async def stream(self, request: Request) -> AsyncIterator[StreamEvent]:
-        body = request_to_wire(request, self._eager, self._cache) | {"stream": True}
+        body = request_to_wire(request, self._eager, self._cache, self._fallbacks) | {"stream": True}
         headers = {
             "x-api-key": self._api_key,
             "anthropic-version": API_VERSION,
             "content-type": "application/json",
         }
-        if beta := betas(request):
+        if beta := betas(request, self._fallbacks):
             headers["anthropic-beta"] = ",".join(beta)
         async with self._client.stream(
             "POST", f"{self._base_url}/v1/messages", json=body, headers=headers

@@ -80,9 +80,11 @@ class StopReason(str, Enum):
     END_TURN = "end_turn"
     TOOL_USE = "tool_use"
     MAX_TOKENS = "max_tokens"
-    REFUSAL = "refusal"
+    REFUSAL = "refusal"  # declined: by the model itself or a safety classifier
+    PAUSE_TURN = "pause_turn"  # a server-side tool loop paused; send the reply back to resume it
+    CONTEXT_WINDOW = "model_context_window_exceeded"  # out of room in the window, not max_tokens
     COMPACTION = "compaction"  # a compaction request returned its summary instead of a reply
-    OTHER = "other"
+    OTHER = "other"  # a value golem doesn't know; Response.raw_stop_reason has it
 
 
 @dataclass
@@ -145,6 +147,23 @@ class Request:
     task_budget: int | None = None
 
 
+@dataclass(frozen=True)
+class Refusal:
+    """Why a reply was declined, as far as the provider says. Any field may be missing."""
+
+    category: str | None = None  # Anthropic's classifier category: cyber, bio, ...; None if not given
+    explanation: str | None = None
+    recommended_model: str | None = None  # a model that might answer instead
+
+
+@dataclass(frozen=True)
+class Fallback:
+    """A model declined and the provider ran another in its place, inside the same call."""
+
+    from_model: str
+    to_model: str
+
+
 @dataclass
 class Response:
     message: Message
@@ -152,6 +171,9 @@ class Response:
     usage: Usage
     model: str
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
+    raw_stop_reason: str = ""  # the provider's own value, for the ones we don't map
+    refusal: Refusal | None = None  # with stop_reason REFUSAL
+    fallbacks: list[Fallback] = field(default_factory=list)
 
 
 # --- Streaming events -------------------------------------------------------

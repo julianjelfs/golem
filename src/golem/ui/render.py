@@ -20,7 +20,7 @@ from rich.spinner import Spinner
 from rich.syntax import Syntax
 from rich.text import Text
 
-from golem.agent import RunDone, ToolDenied, ToolFinished, ToolStarted
+from golem.agent import LoopNotice, RunDone, ToolDenied, ToolFinished, ToolStarted
 from golem.messages import (
     MessageStop,
     Retrying,
@@ -202,6 +202,10 @@ class TurnRenderer:
                 if level == "warn":
                     message += " The model has been told to wrap up."
                 self._line(Text(f"[budget: {message}]", style="bold yellow" if level == "stop" else "yellow"))
+            case LoopNotice(kind=kind, message=message):
+                self._flush_text()
+                style = "dim yellow" if kind == "fallback" else "yellow"
+                self._line(Text(f"[{message}]", style=style))
             case ContextEvent(kind=kind, detail=detail, before=before, after=after):
                 self._flush_text()
                 sizes = f" ({format_tokens(before)} → {format_tokens(after)} tokens)" if before and after else ""
