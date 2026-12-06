@@ -74,7 +74,7 @@ from golem.providers.base import Provider, ProviderError
 
 log = logging.getLogger("golem.router")
 
-THINKING = ("thinking", "redacted_thinking")
+THINKING = ("thinking", "redacted_thinking", "reasoning")  # Anthropic's; OpenAI Responses' reasoning items
 FOREVER = math.inf
 
 

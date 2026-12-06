@@ -16,7 +16,8 @@ A golem is clay brought to life by words written on it. It does exactly what it 
 ```
 src/golem/
   messages.py         neutral types: Message, blocks, Usage, Request, Response
-  providers/          anthropic.py, openai.py (raw httpx, streamed), sse.py, scripted.py (tests)
+  providers/          anthropic.py, openai.py (Chat Completions), openai_responses.py (Responses API),
+                      all raw httpx and streamed; sse.py, scripted.py (tests)
   tools.py            registry: type hints -> JSON Schema, validation, timeouts, truncation
   agent.py            the loop, as a stream of events any UI can consume
   config.py           layered settings with provenance
@@ -340,6 +341,28 @@ files:
 There's no retrieval or embeddings. Whole files fit in the prompt for a long
 time yet.
 
+### OpenAI: two APIs
+
+golem talks to OpenAI through either API:
+
+```toml
+[providers.openai]
+api = "responses"   # or "chat" (Chat Completions), the default
+```
+
+- **Chat Completions** treats a conversation as messages. Tool calls hang off
+  the assistant message, and each result is a message of its own.
+- **Responses** treats it as a list of items: messages, function calls,
+  function call outputs, and reasoning. golem keeps the conversation itself
+  (`store = false`), so the model's reasoning comes back encrypted, and golem
+  sends it back unchanged on later requests. That keeps the model's train of
+  thought across tool calls, which Chat Completions can't do.
+
+Both adapters pass the same scripted conversations (`tests/test_openai_adapters.py`).
+The neutral message model didn't quite cover Responses: its item ids and the
+assistant message `phase` have nowhere to go in a `Text` or `ToolCall`, so they
+travel in a provider-only block that the other adapters ignore.
+
 ### Models and fallbacks
 
 Each call golem makes has a role, and each role is a chain of models: the one
@@ -602,4 +625,4 @@ M1 makes it usable in a terminal, M2 makes it survive long sessions, M3 adds MCP
 ## Caveats
 
 - Provider wire fixtures in `tests/test_providers.py` and `tests/test_streaming.py` are hand-written from the docs. Swap them for recorded responses (`golem --trace`, then `golem trace --raw N`) once keys are available.
-- The OpenAI adapter targets Chat Completions. OpenAI's newer Responses API is a separate adapter worth writing later, if only for the comparison.
+- The Responses API adapter has only been tested against fakes built from the docs, not against OpenAI itself.

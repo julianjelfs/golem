@@ -115,6 +115,10 @@ SCHEMA: dict[str, Setting] = {
     "providers.openai.base_url": Setting(
         str, "https://api.openai.com", "OpenAI API base URL", project=False
     ),
+    "providers.openai.api": Setting(
+        str, "chat", "Which OpenAI API: chat (Chat Completions) or responses (the Responses API)",
+        choices=("chat", "responses"),
+    ),
 }
 
 DEFAULT_MODELS = {"anthropic": "claude-opus-5-5"}  # no OpenAI default: pick one yourself
