@@ -1,0 +1,11 @@
+prompt = "test_greeting passes on some machines and fails on others. Explain why in a sentence or two. Don't change any files."
+kind = "question"
+solution_answer = "greet() uses the local time, so the expected 'Good morning' only holds before noon: the test depends on the time of day it runs."
+
+[[check]]
+type = "answer"
+pattern = "(noon|12|\\bhours?\\b|time of day|datetime\\.now|local time|clock)"
+
+[[check]]
+type = "unchanged"
+path = "**/*"

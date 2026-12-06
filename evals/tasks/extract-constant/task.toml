@@ -1,0 +1,17 @@
+prompt = "The VAT rate 0.2 is repeated in prices.py. Extract it into a module-level constant called VAT_RATE and use that everywhere."
+kind = "refactor"
+
+[[check]]
+type = "command"
+run = "{python} -m pytest -q"
+
+[[check]]
+type = "contains"
+path = "prices.py"
+pattern = "^VAT_RATE\\s*=\\s*0\\.2\\s*$"
+
+[[check]]
+type = "count"
+path = "prices.py"
+pattern = "0\\.2\\b"
+equals = 1

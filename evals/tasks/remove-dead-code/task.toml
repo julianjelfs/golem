@@ -1,0 +1,16 @@
+prompt = "Remove the legacy_export function: nothing uses it any more. Check that's true first, and leave everything else working."
+kind = "refactor"
+
+[[check]]
+type = "command"
+run = "{python} -m pytest -q"
+
+[[check]]
+type = "lacks"
+path = "**/*.py"
+pattern = "legacy_export"
+
+[[check]]
+type = "contains"
+path = "export.py"
+pattern = "def to_csv"

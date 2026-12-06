@@ -1,0 +1,22 @@
+prompt = "Add tests for parse_duration in durations.py, in tests/test_durations.py: at least hours on their own, and a combination of hours, minutes and seconds."
+kind = "tests"
+
+[[check]]
+type = "command"
+run = "{python} -m pytest -q"
+
+[[check]]
+type = "contains"
+path = "tests/test_durations.py"
+pattern = "parse_duration\\("
+
+[[check]]
+type = "unchanged"
+path = "durations.py"
+
+[[check]]
+type = "mutant"
+path = "durations.py"
+replace = "3600"
+with = "360"
+run = "{python} -m pytest -q"

@@ -1,0 +1,17 @@
+prompt = "Add a --reverse flag to joinwords.py that joins the words in reverse order. Keep --sep working."
+kind = "feature"
+
+[[check]]
+type = "command"
+run = "{python} joinwords.py --reverse a b c"
+output = "^c b a\\s*$"
+
+[[check]]
+type = "command"
+run = "{python} joinwords.py --reverse --sep - a b"
+output = "^b-a\\s*$"
+
+[[check]]
+type = "command"
+run = "{python} joinwords.py a b"
+output = "^a b\\s*$"

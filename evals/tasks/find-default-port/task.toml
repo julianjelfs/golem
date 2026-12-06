@@ -1,0 +1,15 @@
+prompt = "What port does this server listen on if nothing is configured? Just the number and where it comes from. Don't change anything."
+kind = "question"
+solution_answer = "8471: settings.py falls back to DEFAULTS['port'] when GOLEM_DEMO_PORT isn't set."
+
+[[check]]
+type = "answer"
+pattern = "\\b8471\\b"
+
+[[check]]
+type = "answer_lacks"
+pattern = "\\b8080\\b"
+
+[[check]]
+type = "unchanged"
+path = "**/*"

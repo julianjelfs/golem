@@ -1,0 +1,10 @@
+prompt = "The tests in this repository fail. Find out why and fix the code. Don't change the tests."
+kind = "fix"
+
+[[check]]
+type = "command"
+run = "{python} -m pytest -q"
+
+[[check]]
+type = "unchanged"
+path = "tests/test_stats.py"

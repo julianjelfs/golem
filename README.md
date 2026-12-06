@@ -37,7 +37,9 @@ src/golem/
   window.py           keeping long conversations inside the context window
   shell.py            the shell tool, and splitting commands for permission rules
   fs.py               sandbox, ignore-aware file listing, glob matching
+  evaluate.py         `golem eval`: running the eval set, checking, saving and comparing results
   __main__.py         `golem "prompt"` CLI
+evals/tasks/          the eval set: small realistic tasks, each with a repo and automatic checks
 evals/                comparisons that need more than a unit test (context_strategies.py, budgets.py, effort.py)
 ```
 
@@ -343,6 +345,40 @@ The environment variable for a nested key uses double underscores: `GOLEM_TOOLS_
 
 API keys never go in config files. Project config arrives with whatever repo you cloned,
 so it isn't allowed to change where requests (and your key) are sent.
+
+### Evals
+
+Unit tests say the parts work; they can't say whether a change to the prompt, the
+tools or the model made golem any better at the job. `golem eval` runs a fixed set of
+small, realistic tasks and checks what's left behind:
+
+```sh
+uv run golem eval --dry-run                # the tasks, and what a run would cost
+uv run golem eval                          # every task once; asks before spending
+uv run golem eval --repeat 3 --task 'fix-*' --effort low
+uv run golem eval --compare evals/results/OLD.json   # against the latest run since
+uv run golem eval --check-solutions        # no model: do the checks themselves work?
+```
+
+There are 12 tasks in `evals/tasks/`: fixing a failing test or a traceback, a bug that
+spans two files, renames, extracting a constant, removing dead code, adding a CLI flag,
+writing a test (checked by putting a bug in and seeing the test catch it), updating a
+README, and questions whose answer is checked and where nothing may be edited. Each is
+a tiny Python project, copied fresh for every run, with a solution that `--check-solutions`
+(and the test suite) uses to prove each task's checks fail as given and pass when solved.
+
+Runs are unattended (as `--yolo`), in parallel (`--parallel`, default 4, all sharing one
+rate limiter), each capped by `--budget` (default $1). Your own `~/.config/golem/GOLEM.md`
+is left out so results don't depend on whose machine ran them. Before starting it prints
+an estimate: from the last saved run on that model if there is one, otherwise a
+deliberately pessimistic guess from the price table. The report gives pass/fail, cost,
+tokens, calls and time per task (medians across repeats), and the results are saved to
+`evals/results/` (not committed) with the model, effort and git commit.
+
+`--compare` shows the change per task and overall, and says whether the change in pass
+rate is more than twice its standard error. With 12 tasks run once it rarely is: one
+task flipping is 8 points, well inside the noise. Use `--repeat` before believing a
+small difference, and believe cost and token differences sooner: they vary much less.
 
 ## Roadmap
 

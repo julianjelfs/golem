@@ -8,6 +8,7 @@
     golem trace [show] [FILE|ID]      read a trace recorded with --trace
     golem --resume [ID] ["prompt"]    carry on with the latest session here, or the one given
     golem auth set|clear <provider>   store or remove an API key in the OS keyring
+    golem eval [--task GLOB] [--repeat N] [--compare OLD [NEW]]   run the eval set (see evaluate.py)
 
 Shared flags for the first two: --provider, --model, --max-tokens, --yolo.
 """
@@ -18,6 +19,7 @@ import argparse
 import asyncio
 import getpass
 import json
+import os
 import signal
 import sys
 from datetime import datetime
@@ -29,20 +31,21 @@ from golem.agent import RunDone
 from golem.app import (
     build_agent, build_budget, build_meter, build_tracer, new_conversation, resume_conversation, session_store,
 )
-from golem.budget import BudgetError
+from golem.budget import BudgetError, BudgetGuard, limits_from
 from golem.sessions import Journal, SessionError
 from golem.trace import read_trace, show, traces_dir
 from golem.config import ConfigError, load_config
 from golem.context import build_system_prompt, describe_context
 from golem.credentials import ENV_VARS, CredentialError, delete_api_key, find_api_key, store_api_key
-from golem.pricing import PricingError
+from golem.evaluate import EvalError
+from golem.pricing import Meter, PriceTable, PricingError, format_dollars, user_pricing_path
 from golem.providers import ProviderError
 from golem.redact import configure_logging, redact
 from golem.ui.approve import TerminalApprover
 from golem.ui.render import TurnRenderer
 from golem.ui.repl import Repl
 
-SUBCOMMANDS = ("config", "auth", "context", "sessions", "trace")
+SUBCOMMANDS = ("config", "auth", "context", "sessions", "trace", "eval")
 
 
 def _err(text: str) -> None:
@@ -215,6 +218,104 @@ def _auth_command(argv: list[str]) -> None:
         print("Removed.")
 
 
+def _eval_command(argv: list[str]) -> None:
+    from golem import evaluate as ev
+
+    parser = argparse.ArgumentParser(prog="golem eval", description="Run the eval set and report what it cost")
+    parser.add_argument("--tasks", type=Path, default=Path("evals/tasks"), help="the tasks directory")
+    parser.add_argument("--task", action="append", metavar="GLOB", help="only tasks matching (repeatable)")
+    parser.add_argument("--provider", choices=["anthropic", "openai"])
+    parser.add_argument("--model")
+    parser.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"))
+    parser.add_argument("--repeat", type=int, default=1, help="runs of each task; more runs, less noise")
+    parser.add_argument("--parallel", type=int, default=4, help="runs at once (default 4)")
+    parser.add_argument("--budget", default="$1", metavar="AMOUNT", help="most one run may spend (default $1)")
+    parser.add_argument("--output", type=Path, default=Path("evals/results"), help="where results are saved")
+    parser.add_argument("--yes", "-y", action="store_true", help="don't ask before spending")
+    parser.add_argument("--dry-run", action="store_true", help="show the tasks and the estimate, run nothing")
+    parser.add_argument("--compare", nargs="+", metavar="RESULTS", type=Path,
+                        help="compare two saved runs (or one with the latest for its model), run nothing")
+    parser.add_argument("--check-solutions", action="store_true",
+                        help="no model: check each task's checks fail as given and pass with its solution")
+    args = parser.parse_args(argv)
+
+    if args.compare:
+        if len(args.compare) > 2:
+            sys.exit("golem eval: --compare takes one or two results files")
+        old = ev.load_run(args.compare[0])
+        new_path = args.compare[1] if len(args.compare) == 2 else ev.latest(args.output, old.meta.get("model", ""))
+        if new_path is None or new_path.resolve() == args.compare[0].resolve():
+            sys.exit(f"golem eval: nothing newer for {old.meta.get('model')} in {args.output} to compare with")
+        print(ev.compare(old, ev.load_run(new_path)))
+        return
+
+    tasks = ev.load_tasks(args.tasks, args.task)
+    if args.check_solutions:
+        bad = 0
+        for task, before, after in ev.check_solutions(tasks):
+            tests_nothing = all(c.passed for c in before)
+            broken = [c for c in after if not c.passed]
+            bad += tests_nothing or bool(broken)
+            print(f"{'BAD' if tests_nothing or broken else 'ok '} {task.name}")
+            if tests_nothing:
+                print("    every check passes before any change: the task tests nothing")
+            for c in broken:
+                print(f"    fails with the solution: {c.check} {c.detail}")
+        sys.exit(1 if bad else 0)
+
+    config = load_config(Path.cwd(), flags={"provider": args.provider, "model": args.model, "effort": args.effort})
+    prices = PriceTable.load(user_pricing_path())
+    previous_path = ev.latest(args.output, config.model)
+    previous = ev.load_run(previous_path) if previous_path else None
+    dollars, basis = ev.estimate(tasks, args.repeat, previous, prices.find(config["provider"], config.model))
+    runs = len(tasks) * args.repeat
+    print(f"{len(tasks)} task(s) x {args.repeat} = {runs} run(s) on {config.model}"
+          f" ({config['provider']}, effort {config['effort'] or 'default'}), {args.parallel} at a time.")
+    cap = f"; at most {args.budget} a run"
+    print(f"Estimated cost: {'unknown' if dollars is None else format_dollars(dollars)} ({basis}){cap}.")
+    if args.dry_run:
+        for t in tasks:
+            print(f"  {t.name}  [{t.kind}]")
+        return
+    if not args.yes:
+        if not sys.stdin.isatty():
+            sys.exit("golem eval: not a terminal, so nothing to ask: pass --yes to spend the money")
+        if input("Run? [y/N] ").strip().lower() not in ("y", "yes"):
+            return
+
+    # Checks and the agent's shell both run pytest and friends: find this venv's first.
+    os.environ["PATH"] = os.pathsep.join([str(Path(sys.executable).parent), os.environ.get("PATH", "")])
+    # Your own GOLEM.md would make results depend on whose machine ran them.
+    prompt_env = {**os.environ, "XDG_CONFIG_HOME": str(Path(args.tasks).resolve() / ".no-user-config")}
+
+    def make_agent(work: Path, task):
+        meter = Meter(prices)
+        budget = BudgetGuard(meter, run=limits_from(None, None, args.budget))
+        agent = build_agent(config, work, yolo=True, prompt=build_system_prompt(work, prompt_env),
+                            meter=meter, budget=budget)
+        if task.max_turns:
+            agent.max_turns = task.max_turns
+
+        def spent():
+            u = meter.usage
+            return meter.cost.total, u.input_tokens + u.cache_write_tokens, u.cache_read_tokens, u.output_tokens
+
+        return agent, spent
+
+    meta = {"date": datetime.now().isoformat(timespec="seconds"), "provider": config["provider"],
+            "model": config.model, "effort": config["effort"], "repeat": args.repeat, "budget": args.budget,
+            "commit": ev.git_commit(Path.cwd()), "tasks": [t.name for t in tasks]}
+    results = ev.run_sync(ev.run_all(tasks, make_agent, args.repeat, args.parallel,
+                                     on_done=lambda r: print(ev.progress_line(r), flush=True)))
+    run = ev.Run(meta, results)  # type: ignore[arg-type]
+    print()
+    print(ev.report(run))
+    path = ev.save(run, args.output)
+    print(f"\nSaved {path}")
+    if previous_path:
+        print(f"Compare with the previous run: golem eval --compare {previous_path} {path}")
+
+
 def _prompt_command(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(prog="golem", epilog="Also: golem sessions, golem config, golem context, golem auth")
     parser.add_argument("prompt", nargs="?", help="omit for an interactive session")
@@ -247,10 +348,10 @@ def main() -> None:
         # prompt "config" to the model, quote something around it.
         if argv and argv[0] in SUBCOMMANDS:
             {"config": _config_command, "auth": _auth_command, "context": _context_command,
-             "sessions": _sessions_command, "trace": _trace_command}[argv[0]](argv[1:])
+             "sessions": _sessions_command, "trace": _trace_command, "eval": _eval_command}[argv[0]](argv[1:])
         else:
             _prompt_command(argv)
-    except (BudgetError, ConfigError, CredentialError, PricingError, SessionError) as e:
+    except (BudgetError, ConfigError, CredentialError, EvalError, PricingError, SessionError) as e:
         _err(f"golem: {e}")
         sys.exit(2)
     except ProviderError as e:
