@@ -12,6 +12,11 @@ dependencies = [
 
 [project.optional-dependencies]
 keyring = ["keyring>=25"]
+web = [
+    "starlette>=0.40",
+    "uvicorn>=0.30",
+    "websockets>=13",
+]
 
 [dependency-groups]
 dev = ["pytest>=8", "pytest-asyncio>=0.24"]

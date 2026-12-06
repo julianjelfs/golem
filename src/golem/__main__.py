@@ -105,7 +105,14 @@ def _run(args: argparse.Namespace) -> None:
                         memory=memory)
     if args.yolo:
         _err("golem: --yolo: tool calls run without asking (deny rules still apply)")
-    if args.prompt is not None:
+    if getattr(args, "web", False):
+        from golem.ui.web import WebSession, serve
+
+        journal = conversation.journal
+        session = WebSession(agent, conversation, meter, title=f"golem · {Path.cwd().name}",
+                             session_id=getattr(journal, "id", None))
+        main = serve(session, port=args.port, open_browser=not args.no_browser)
+    elif args.prompt is not None:
         main = _one_shot(agent, conversation, args.prompt, can_ask=sys.stdin.isatty(), meter=meter)
     elif not sys.stdin.isatty():
         # stdin is the prompt, so there's no one to ask: calls needing approval are refused.
@@ -412,7 +419,14 @@ def _prompt_command(argv: list[str]) -> None:
         action="store_true",
         help="run tool calls without asking for permission (deny rules still apply)",
     )
-    _run(parser.parse_args(argv))
+    parser.add_argument("--web", action="store_true",
+                        help="drive the session from a browser: a local web UI on 127.0.0.1 (needs golem[web])")
+    parser.add_argument("--port", type=int, default=0, help="with --web: the port (default: any free one)")
+    parser.add_argument("--no-browser", action="store_true", help="with --web: print the URL, don't open it")
+    args = parser.parse_args(argv)
+    if args.web and args.prompt is not None:
+        parser.error("--web takes no prompt: type it in the browser")
+    _run(args)
 
 
 def main() -> None:

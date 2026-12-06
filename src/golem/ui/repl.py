@@ -28,7 +28,7 @@ from golem.agent import Agent, RunDone, RunResult
 from golem.context import SystemPrompt, describe_context
 from golem.budget import BudgetError, Limits, parse_amount
 from golem.conversation import Conversation
-from golem.messages import EFFORT_LEVELS, Message, MessageStop, StopReason, ToolCall, ToolResult, Usage, current_effort
+from golem.messages import EFFORT_LEVELS, MessageStop, StopReason, ToolCall, ToolResult, Usage, current_effort
 from golem.pricing import KINDS, Meter, cache_hit_rate, format_dollars
 from golem.providers import ProviderError
 from golem.providers.anthropic import PER_MESSAGE_EFFORT
@@ -38,6 +38,7 @@ from golem.ui.approve import TerminalApprover
 from golem.mcp import McpError
 from golem.memory import Memory
 from golem.memory import edit as edit_memory
+from golem.turns import TAKEN_BACK, continue_question, prepare_continue, take_back_refused
 from golem.ui.render import TurnRenderer
 from golem.ui.terminal import no_echo
 from golem.window import describe as describe_window
@@ -57,10 +58,6 @@ COMMANDS = {
     "/mcp": "MCP servers: /mcp [restart|login|logout NAME], resources, prompts, prompt SERVER NAME a=b",
 }
 
-
-# Sent when you ask for a cut-off reply to be continued. Prefilling the reply
-# would be neater, but current Anthropic models don't allow it.
-CONTINUE = "[Your last reply was cut off by the output limit. Carry on from exactly where it stopped, without repeating anything.]"
 
 
 class Prompter(Protocol):
@@ -186,13 +183,13 @@ class Repl:
         continuing = False
         while (result := await self._run(continuing)) is not None:
             if result.stop_reason is StopReason.REFUSAL:
-                self._forget_refused_prompt(before, sent)
+                if take_back_refused(self.conversation, before, sent):
+                    self.console.print(Text(TAKEN_BACK, style="dim"))
                 return
-            question = self._offer_to_continue(result)
+            question = continue_question(result, self.agent)
             if question is None or not await self._confirm(question):
                 return
-            if result.stop_reason is StopReason.MAX_TOKENS:
-                self.conversation.add_user_text(CONTINUE)
+            prepare_continue(result, self.conversation)
             continuing = True
 
     async def _mentioned(self, text: str) -> list:
@@ -238,33 +235,12 @@ class Repl:
             self.last_tools = renderer.tool_results
         return self._result
 
-    def _offer_to_continue(self, result: RunResult) -> str | None:
-        if result.stop_reason == "max_turns":
-            n = self.agent.max_turns
-            return f"That's {n} model calls, the most for one prompt (max_turns). Carry on for another {n}?"
-        if result.stop_reason is StopReason.MAX_TOKENS:
-            return f"The reply was cut off at the output limit ({self.agent.max_tokens:,} tokens). Continue it?"
-        return None
-
     async def _confirm(self, question: str) -> bool:
         try:
             answer = await self.questions.prompt_async(f"{question} [y/N] ")
         except (EOFError, KeyboardInterrupt):
             return False
         return answer.strip().lower() in ("y", "yes")
-
-    def _forget_refused_prompt(self, before: list[Message], sent: list[Message]) -> None:
-        """If the very first reply to a prompt was declined, take the prompt back out.
-
-        Otherwise it stays at the end of the history, and the next thing you type
-        is sent along with it, to be declined again. Only when nothing else has
-        changed since it was added: taking back the last message is safe, where
-        rewriting earlier ones would not be.
-        """
-        if self.conversation.messages == sent:
-            self.conversation.rewrite(before)
-            self.console.print(Text("Your message has been taken out of the conversation, so it won't be sent "
-                                    "again. Rephrase it, or try another model with /model.", style="dim"))
 
     async def _mcp_command(self, arg: str) -> None:
         manager = getattr(self.agent.tools, "mcp", None)
