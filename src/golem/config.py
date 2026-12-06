@@ -48,6 +48,7 @@ SCHEMA: dict[str, Setting] = {
     ),
     "permissions.ask": Setting(list, [], "Rules for tool calls to ask about", merge=True),
     "permissions.deny": Setting(list, [], "Rules for tool calls to refuse", merge=True),
+    "trace": Setting(bool, False, "Record every API request and response (golem trace show)"),
     "sessions.save": Setting(bool, True, "Save conversations so they can be resumed (golem --resume)"),
     "providers.anthropic.prompt_caching": Setting(
         bool, True, "Mark cache breakpoints so repeated prompt prefixes are billed as cache reads"
