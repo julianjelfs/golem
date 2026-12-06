@@ -24,7 +24,8 @@ from golem.pricing import Meter, MeteredProvider, PriceTable
 from golem.providers import AnthropicProvider, ScriptedProvider
 from golem.providers import anthropic as anth
 from golem.providers import openai as oai
-from golem.ui.repl import CONTINUE, Repl
+from golem.turns import CONTINUE
+from golem.ui.repl import Repl
 
 
 def _resp(blocks, stop, **kw):

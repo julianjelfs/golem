@@ -85,6 +85,46 @@ def _summarise_result(content: str, limit: int = 100) -> str:
     return first + (f"  (+{len(lines) - 1} lines)" if len(lines) > 1 else "")
 
 
+def notice(event: object) -> tuple[str, str] | None:
+    """(style, text) for an event that's a line of news rather than content: shared by every UI."""
+    match event:
+        case StreamReset(quiet=False):
+            return "yellow", "[connection lost; restarting this response]"
+        case ModelSwitch(role=role, from_model=old, to_model=new, reason=reason):
+            where = "" if role == "main" else f" for {role}"
+            return "yellow", (f"[switched{where} from {old} to {new}: {reason}. The new model starts with a "
+                              "cold prompt cache, so its first call costs more]")
+        case Retrying(attempt=attempt, delay=delay, error=error):
+            return "dim yellow", f"[attempt {attempt} failed: {type(error).__name__}; retrying in {delay:.1f}s]"
+        case Waiting(seconds=seconds, reason=reason):
+            return "dim yellow", f"[waiting {seconds:.0f}s to stay inside the rate limit: {reason}]"
+        case BudgetEvent(level=level, message=message):
+            if level == "warn":
+                message += " The model has been told to wrap up."
+            return ("bold yellow" if level == "stop" else "yellow"), f"[budget: {message}]"
+        case LoopNotice(kind=kind, message=message):
+            return ("dim yellow" if kind == "fallback" else "yellow"), f"[{message}]"
+        case ContextEvent(kind=kind, detail=detail, before=before, after=after):
+            sizes = f" ({format_tokens(before)} → {format_tokens(after)} tokens)" if before and after else ""
+            return ("yellow" if kind == "failed" else "dim cyan"), f"[context: {detail}{sizes}]"
+    return None
+
+
+def run_summary(result, cost: str | None = None, gauge: str | None = None) -> str:
+    """The line after a run: calls, tokens, cost, how full the context is, and why it stopped if unusual."""
+    u = result.usage
+    parts = [f"{result.turns} model call{'s' if result.turns != 1 else ''}", f"{u.input_tokens:,} in", f"{u.output_tokens:,} out"]
+    if u.cache_read_tokens:
+        parts.append(f"{u.cache_read_tokens:,} cached")
+    if cost:
+        parts.append(cost)
+    if gauge:
+        parts.append(gauge)
+    if result.stop_reason not in (StopReason.END_TURN,):
+        parts.append(f"stopped: {getattr(result.stop_reason, 'value', result.stop_reason)}")
+    return " · ".join(parts)
+
+
 class TurnRenderer:
     """Renders one run of the agent. Use as a context manager."""
 
@@ -217,47 +257,23 @@ class TurnRenderer:
                 # The beauty of the live region: unfinished text can simply vanish.
                 self.pending = ""
                 if not quiet:
-                    self._line(Text("[connection lost; restarting this response]", style="yellow"))
-            case ModelSwitch(role=role, from_model=old, to_model=new, reason=reason):
-                self._flush_text()
-                where = "" if role == "main" else f" for {role}"
-                self._line(Text(f"[switched{where} from {old} to {new}: {reason}. The new model starts with a "
-                                "cold prompt cache, so its first call costs more]", style="yellow"))
-            case Retrying(attempt=attempt, delay=delay, error=error):
-                self._line(Text(f"[attempt {attempt} failed: {type(error).__name__}; retrying in {delay:.1f}s]", style="dim yellow"))
-                self.status = "Waiting to retry"
-            case Waiting(seconds=seconds, reason=reason):
-                self._line(Text(f"[waiting {seconds:.0f}s to stay inside the rate limit: {reason}]", style="dim yellow"))
-                self.status = "Waiting for the rate limit"
+                    style, message = notice(event)  # type: ignore[misc]
+                    self._line(Text(message, style=style))
             case MessageStop():
                 self._flush_text()
-            case BudgetEvent(level=level, message=message):
+            case ModelSwitch() | Retrying() | Waiting() | BudgetEvent() | LoopNotice() | ContextEvent():
                 self._flush_text()
-                if level == "warn":
-                    message += " The model has been told to wrap up."
-                self._line(Text(f"[budget: {message}]", style="bold yellow" if level == "stop" else "yellow"))
-            case LoopNotice(kind=kind, message=message):
-                self._flush_text()
-                style = "dim yellow" if kind == "fallback" else "yellow"
-                self._line(Text(f"[{message}]", style=style))
-            case ContextEvent(kind=kind, detail=detail, before=before, after=after):
-                self._flush_text()
-                sizes = f" ({format_tokens(before)} → {format_tokens(after)} tokens)" if before and after else ""
-                self._line(Text(f"[context: {detail}{sizes}]", style="yellow" if kind == "failed" else "dim cyan"))
+                style, message = notice(event)  # type: ignore[misc]
+                self._line(Text(message, style=style))
+                if isinstance(event, Retrying):
+                    self.status = "Waiting to retry"
+                elif isinstance(event, Waiting):
+                    self.status = "Waiting for the rate limit"
             case RunDone(result=result):
                 self._flush_text()
                 self.status = None
-                u = result.usage
-                parts = [f"{result.turns} model call{'s' if result.turns != 1 else ''}", f"{u.input_tokens:,} in", f"{u.output_tokens:,} out"]
-                if u.cache_read_tokens:
-                    parts.append(f"{u.cache_read_tokens:,} cached")
-                if self.meter is not None:
-                    parts.append(self._cost_summary())
-                if self.gauge and (gauge := self.gauge()):
-                    parts.append(gauge)
-                if result.stop_reason not in (StopReason.END_TURN,):
-                    parts.append(f"stopped: {getattr(result.stop_reason, 'value', result.stop_reason)}")
-                self._line(Text(" · ".join(parts), style="dim"))
+                cost = self._cost_summary() if self.meter is not None else None
+                self._line(Text(run_summary(result, cost, self.gauge() if self.gauge else None), style="dim"))
                 for warning in self.meter.take_warnings() if self.meter else []:
                     self._line(Text(warning, style="yellow"))
         self._refresh()

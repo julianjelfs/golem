@@ -26,7 +26,9 @@ src/golem/
   app.py              builds an agent from config
   conversation.py     history that survives cancelled turns
   permissions.py      allow / ask / deny rules and the policy that applies them
-  ui/                 terminal REPL, streaming markdown renderer, approval prompt
+  ui/                 terminal REPL, streaming markdown renderer, approval prompt;
+                      web.py + web.html: the optional browser UI (`golem --web`)
+  turns.py            what a turn does around the agent, shared by the REPL and the web UI
   builtin_tools.py    list_dir, glob, grep, read_file, edit_file, write_file (sandboxed)
   editing.py          exact-string edits, diffs, line-ending handling
   context.py          system prompt: prompts/system.md + GOLEM.md files + environment
@@ -58,6 +60,7 @@ uv run golem                             # interactive session
 uv run golem "What's in this directory?" # one-shot; or pipe the prompt in
 uv run golem config                      # effective settings and where each came from
 uv run golem mcp                         # start the configured MCP servers and list what they offer
+uv run --extra web golem --web           # the same session in a browser (see Web UI)
 ```
 
 ## In the REPL
@@ -583,6 +586,37 @@ to it. Servers that rely on a Client ID Metadata Document instead of
 registration need a `client_id` configured, because publishing that document
 means hosting it at an HTTPS URL.
 
+### Web UI
+
+`golem --web` runs the session in a browser tab instead of the terminal. It's
+optional, and needs the extra: `pip install 'golem[web]'` or `uv sync --extra web`
+(Starlette, uvicorn, websockets). It prints a URL and opens it; `--port` picks
+the port (default: any free one) and `--no-browser` just prints it. Ctrl-C stops it.
+
+The page is a view onto the same agent the REPL drives: the agent's events go
+out over a websocket, prompts, approvals and cancels come back, and approvals go
+through the same permission rules and the same `[y]es / [a]lways / always [t]ool
+/ [n]o` choices. Esc cancels a turn. A reload picks up where it was, history and
+any pending approval included. One tab at a time: opening a second closes the first.
+
+It can run your shell, so it's locked down as a local service ought to be:
+
+- it listens on 127.0.0.1 only;
+- the URL carries a random token (as Jupyter's does), which the page swaps for
+  an HttpOnly, SameSite=strict cookie and removes from the address bar;
+- every request, websocket included, has to present the token, name
+  `127.0.0.1:PORT` or `localhost:PORT` as its Host (which stops DNS rebinding),
+  and, if it has an Origin, come from that same origin. A websocket must have one;
+- the page has a strict Content-Security-Policy (nonce'd script, no framing),
+  and model output is rendered as markdown with raw HTML switched off.
+
+So a page on another site, or another port on localhost, can't open the
+websocket or read anything, even with the cookie in the browser. It can still
+send a blind request, which gets a 403.
+
+The REPL's slash commands (`/model`, `/usage`, `/memory`, ...) aren't in the web
+UI yet; nor is anything not covered above.
+
 ### Evals
 
 Unit tests say the parts work; they can't say whether a change to the prompt, the
@@ -625,4 +659,5 @@ M1 makes it usable in a terminal, M2 makes it survive long sessions, M3 adds MCP
 ## Caveats
 
 - Provider wire fixtures in `tests/test_providers.py` and `tests/test_streaming.py` are hand-written from the docs. Swap them for recorded responses (`golem --trace`, then `golem trace --raw N`) once keys are available.
+- The web UI has been driven in a real browser (Chromium) against a fake API, not a real one.
 - The Responses API adapter has only been tested against fakes built from the docs, not against OpenAI itself.
