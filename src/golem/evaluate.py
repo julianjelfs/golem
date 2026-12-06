@@ -265,6 +265,9 @@ async def run_task(task: Task, attempt: int, make_agent: AgentFactory) -> TaskRe
             result = await agent.run(task.prompt)
         except Exception as e:  # noqa: BLE001 - a failed run is a result, not a crash
             error = f"{type(e).__name__}: {e}"
+        finally:
+            if tools := getattr(agent, "tools", None):
+                await tools.aclose()
         seconds = time.monotonic() - start
         answer = result.text if result else ""
         checks = await asyncio.to_thread(run_checks, task, work, answer)

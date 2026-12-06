@@ -86,7 +86,7 @@ class RunDone:
 class LoopNotice:
     """Something about how the run is going that the user should know about."""
 
-    kind: str  # fallback | refusal | truncated | repeating | paused | context_window | unknown_stop
+    kind: str  # fallback | refusal | truncated | repeating | paused | context_window | unknown_stop | tools
     message: str
 
 
@@ -204,6 +204,9 @@ class Agent:
             self.budget.start_run()
         repeats = Repeats(self.max_repeats)
         pauses = 0
+        if not continuing:
+            for problem in await self.tools.prepare():  # e.g. start MCP servers, the first time
+                yield LoopNotice("tools", problem)
 
         def done(turns: int, stop: StopReason | str, refusal: Refusal | None = None) -> RunDone:
             return RunDone(RunResult(messages, usage, turns, stop, refusal))

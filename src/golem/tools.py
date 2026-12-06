@@ -6,7 +6,7 @@ import asyncio
 import inspect
 import types
 from dataclasses import dataclass
-from typing import Any, Callable, Union, get_args, get_origin, get_type_hints
+from typing import Any, Awaitable, Callable, Union, get_args, get_origin, get_type_hints
 
 from golem.messages import ToolCall, ToolResult, ToolSpec
 
@@ -117,12 +117,15 @@ class ToolOutput:
 
     content: str
     display: str | None = None
+    is_error: bool = False  # it ran, and failed: tell the model so
 
 
 class ToolRegistry:
     def __init__(self, timeout: float = 60.0, max_output_chars: int = 20_000):
         self._tools: dict[str, Tool] = {}
         self._reset_hooks: list[Callable[[], None]] = []
+        self._prepare_hooks: list[Callable[[], Awaitable[list[str]]]] = []
+        self._close_hooks: list[Callable[[], Awaitable[None]]] = []
         self.timeout = timeout
         self.max_output_chars = max_output_chars
 
@@ -146,6 +149,31 @@ class ToolRegistry:
         if tool.spec.name in self._tools:
             raise ValueError(f"Duplicate tool name: {tool.spec.name}")
         self._tools[tool.spec.name] = tool
+
+    def remove(self, name: str) -> None:
+        self._tools.pop(name, None)
+
+    @property
+    def names(self) -> list[str]:
+        return sorted(self._tools)
+
+    def on_prepare(self, hook: Callable[[], Awaitable[list[str]]]) -> None:
+        """Register something to do before a run uses the tools (start MCP servers). It returns problems to report."""
+        self._prepare_hooks.append(hook)
+
+    def on_close(self, hook: Callable[[], Awaitable[None]]) -> None:
+        """Register clean-up for when golem is done with these tools (stop MCP servers)."""
+        self._close_hooks.append(hook)
+
+    async def prepare(self) -> list[str]:
+        problems: list[str] = []
+        for hook in self._prepare_hooks:
+            problems += await hook()
+        return problems
+
+    async def aclose(self) -> None:
+        for hook in self._close_hooks:
+            await hook()
 
     def on_reset(self, hook: Callable[[], None]) -> None:
         """Register state to clear when a new conversation starts (e.g. which files were read)."""
@@ -185,13 +213,14 @@ class ToolRegistry:
             return err(f"{type(e).__name__}: {e}")
 
         display = None
+        is_error = False
         if isinstance(output, ToolOutput):
-            output, display = output.content, output.display
+            output, display, is_error = output.content, output.display, output.is_error
         text = output if isinstance(output, str) else repr(output)
         if len(text) > self.max_output_chars:
             dropped = len(text) - self.max_output_chars
             text = text[: self.max_output_chars] + f"\n[truncated {dropped} characters]"
-        return ToolResult(call.id, text, display=display)
+        return ToolResult(call.id, text, is_error=is_error, display=display)
 
     async def execute_all(self, calls: list[ToolCall]) -> list[ToolResult]:
         return list(await asyncio.gather(*(self.execute(c) for c in calls)))

@@ -31,6 +31,7 @@ from golem.sessions import (
     repair_loaded,
     sessions_dir,
 )
+from golem.mcp import McpManager, parse_servers
 from golem.tools import ToolRegistry
 from golem.trace import Tracer, TracingTransport, traces_dir
 from golem.window import ContextManager, ContextWindows, user_models_path
@@ -136,6 +137,8 @@ def build_agent(
         max_output_chars=config["tools.max_output_chars"],
     )
     register_builtins(tools, root)
+    if config["mcp.servers"]:
+        McpManager(parse_servers(config["mcp.servers"]), root).attach(tools)
     return Agent(
         provider=build_provider(config, meter, tracer),
         model=config.model,
