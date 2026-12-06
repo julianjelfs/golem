@@ -75,6 +75,10 @@ SCHEMA: dict[str, Setting] = {
     "budget.run_tokens": Setting(int, None, "Most one prompt may spend, in tokens read for the first time or written"),
     "budget.session_dollars": Setting(float, None, "Most a session may spend, in dollars (--session-budget)"),
     "budget.session_tokens": Setting(int, None, "Most a session may spend, in tokens"),
+    "mcp.servers": Setting(
+        dict, {}, "MCP servers to start: [mcp.servers.NAME] with command, args, env (see golem.mcp)",
+        project=False, merge=True,
+    ),
     "trace": Setting(bool, False, "Record every API request and response (golem trace show)"),
     "sessions.save": Setting(bool, True, "Save conversations so they can be resumed (golem --resume)"),
     "providers.anthropic.prompt_caching": Setting(
@@ -127,6 +131,8 @@ class Config:
         for key in SCHEMA:
             value = self.values[key]
             shown = "(unset)" if value is None else repr(value)
+            if isinstance(value, dict):  # mcp.servers: the names will do (golem mcp has the rest)
+                shown = ", ".join(value) or "(none)"
             lines.append(f"{key:<{width}}  {shown:<30}  # {self.sources[key]}")
         return "\n".join(lines)
 
@@ -148,7 +154,7 @@ def _flatten(data: dict[str, Any], prefix: str = "") -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in data.items():
         dotted = f"{prefix}{key}"
-        if isinstance(value, dict):
+        if isinstance(value, dict) and not (dotted in SCHEMA and SCHEMA[dotted].type is dict):
             out.update(_flatten(value, f"{dotted}."))
         else:
             out[dotted] = value
@@ -157,6 +163,22 @@ def _flatten(data: dict[str, Any], prefix: str = "") -> dict[str, Any]:
 
 def _coerce(key: str, value: Any, origin: str) -> Any:
     setting = SCHEMA[key]
+    if setting.type is dict:
+        if isinstance(value, str):  # from the environment: a JSON object
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                raise ConfigError(f"{origin}: {key} should be a JSON object")
+        if key == "mcp.servers":
+            from golem.mcp import parse_servers
+
+            try:
+                parse_servers(value)
+            except ValueError as e:
+                raise ConfigError(f"{origin}: {key}: {e}") from e
+        elif not isinstance(value, dict):
+            raise ConfigError(f"{origin}: {key} should be a table")
+        return value
     if setting.type is list:
         if isinstance(value, str):  # from the environment: a JSON array
             try:
@@ -223,7 +245,10 @@ def load_config(
     def apply(key: str, value: Any, origin: str) -> None:
         _check_key(key, origin)
         value = _coerce(key, value, origin)
-        if SCHEMA[key].merge:
+        if SCHEMA[key].merge and isinstance(value, dict):
+            values[key] = {**values[key], **value}  # later layers replace a server of the same name
+            sources[key] = origin if sources[key] == "default" else f"{sources[key]} + {origin}"
+        elif SCHEMA[key].merge:
             values[key] = values[key] + [v for v in value if v not in values[key]]
             sources[key] = origin if sources[key] == "default" else f"{sources[key]} + {origin}"
         else:

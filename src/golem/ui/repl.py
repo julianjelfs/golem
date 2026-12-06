@@ -33,6 +33,7 @@ from golem.providers.anthropic import PER_MESSAGE_EFFORT
 from golem.redact import redact
 from golem.sessions import Journal, SessionInfo
 from golem.ui.approve import TerminalApprover
+from golem.mcp import McpError
 from golem.ui.render import TurnRenderer
 from golem.ui.terminal import no_echo
 from golem.window import describe as describe_window
@@ -48,6 +49,7 @@ COMMANDS = {
     "/context": "show the system prompt, its sources, and how full the context window is",
     "/budget": "show spending limits; /budget run|session AMOUNT|off sets one ($2, 200k)",
     "/effort [level]": "show or set how hard the model thinks and works: low, medium, high, xhigh, max",
+    "/mcp [restart NAME]": "show MCP servers and their tools; restart one",
 }
 
 
@@ -161,6 +163,9 @@ class Repl:
             line = line.strip()
             if not line:
                 continue
+            if line.startswith("/mcp"):
+                await self._mcp_command(line.partition(" ")[2].strip())
+                continue
             if line.startswith("/"):
                 if not self.command(line):
                     break
@@ -241,6 +246,25 @@ class Repl:
             self.conversation.rewrite(before)
             self.console.print(Text("Your message has been taken out of the conversation, so it won't be sent "
                                     "again. Rephrase it, or try another model with /model.", style="dim"))
+
+    async def _mcp_command(self, arg: str) -> None:
+        manager = getattr(self.agent.tools, "mcp", None)
+        if manager is None:
+            self.console.print(Text("No MCP servers configured ([mcp.servers.NAME] in user config).", style="dim"))
+            return
+        if arg.startswith("restart"):
+            name = arg.removeprefix("restart").strip()
+            try:
+                line = await manager.restart(name)
+            except McpError as e:
+                line = str(e)
+            self.console.print(Text(line, style="dim"))
+            return
+        for line in manager.describe():
+            self.console.print(Text(line, style="dim"))
+        mcp_tools = [n for n in self.agent.tools.names if n.startswith("mcp__")]
+        if mcp_tools:
+            self.console.print(Text("Tools: " + ", ".join(mcp_tools), style="dim"))
 
     def _effort_command(self, arg: str) -> None:
         if arg:

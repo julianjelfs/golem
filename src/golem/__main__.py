@@ -8,6 +8,7 @@
     golem trace [show] [FILE|ID]      read a trace recorded with --trace
     golem --resume [ID] ["prompt"]    carry on with the latest session here, or the one given
     golem auth set|clear <provider>   store or remove an API key in the OS keyring
+    golem mcp                         start the configured MCP servers, list their tools, stop them
     golem eval [--task GLOB] [--repeat N] [--compare OLD [NEW]]   run the eval set (see evaluate.py)
 
 Shared flags for the first two: --provider, --model, --max-tokens, --yolo.
@@ -45,7 +46,7 @@ from golem.ui.approve import TerminalApprover
 from golem.ui.render import TurnRenderer
 from golem.ui.repl import Repl
 
-SUBCOMMANDS = ("config", "auth", "context", "sessions", "trace", "eval")
+SUBCOMMANDS = ("config", "auth", "context", "sessions", "trace", "eval", "mcp")
 
 
 def _err(text: str) -> None:
@@ -95,16 +96,25 @@ def _run(args: argparse.Namespace) -> None:
     if args.yolo:
         _err("golem: --yolo: tool calls run without asking (deny rules still apply)")
     if args.prompt is not None:
-        _run_until_hung_up(_one_shot(agent, conversation, args.prompt, can_ask=sys.stdin.isatty(), meter=meter))
+        main = _one_shot(agent, conversation, args.prompt, can_ask=sys.stdin.isatty(), meter=meter)
     elif not sys.stdin.isatty():
         # stdin is the prompt, so there's no one to ask: calls needing approval are refused.
-        _run_until_hung_up(_one_shot(agent, conversation, sys.stdin.read(), can_ask=False, meter=meter))
+        main = _one_shot(agent, conversation, sys.stdin.read(), can_ask=False, meter=meter)
     else:
         repl = Repl(
             agent, Console(), prompt=prompt, meter=meter, conversation=conversation,
             new_conversation=lambda: new_conversation(config, Path.cwd(), store), resumed=resumed,
         )
-        _run_until_hung_up(repl.run())
+        main = repl.run()
+    _run_until_hung_up(_then_close(main, agent))
+
+
+async def _then_close(main, agent) -> None:
+    """Run, then shut down whatever the tools started (MCP servers), however it ended."""
+    try:
+        await main
+    finally:
+        await agent.tools.aclose()
 
 
 def _run_until_hung_up(main) -> None:
@@ -316,6 +326,21 @@ def _eval_command(argv: list[str]) -> None:
         print(f"Compare with the previous run: golem eval --compare {previous_path} {path}")
 
 
+def _mcp_command(argv: list[str]) -> None:
+    from golem.mcp import list_servers, parse_servers
+
+    argparse.ArgumentParser(prog="golem mcp", description="Start each configured MCP server, list its tools, stop it").parse_args(argv)
+    config = load_config(Path.cwd())
+    servers = parse_servers(config["mcp.servers"])
+    if not servers:
+        print("No MCP servers configured. In your user config:\n\n"
+              "    [mcp.servers.filesystem]\n    command = \"npx\"\n"
+              "    args = [\"-y\", \"@modelcontextprotocol/server-filesystem\", \"/some/dir\"]")
+        return
+    for line in asyncio.run(list_servers(servers, Path.cwd())):
+        print(redact(line))
+
+
 def _prompt_command(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(prog="golem", epilog="Also: golem sessions, golem config, golem context, golem auth")
     parser.add_argument("prompt", nargs="?", help="omit for an interactive session")
@@ -348,7 +373,8 @@ def main() -> None:
         # prompt "config" to the model, quote something around it.
         if argv and argv[0] in SUBCOMMANDS:
             {"config": _config_command, "auth": _auth_command, "context": _context_command,
-             "sessions": _sessions_command, "trace": _trace_command, "eval": _eval_command}[argv[0]](argv[1:])
+             "sessions": _sessions_command, "trace": _trace_command, "eval": _eval_command,
+             "mcp": _mcp_command}[argv[0]](argv[1:])
         else:
             _prompt_command(argv)
     except (BudgetError, ConfigError, CredentialError, EvalError, PricingError, SessionError) as e:
