@@ -32,9 +32,11 @@ src/golem/
   pricing.py          prices (pricing.toml) -> dollars, metered per call
   sessions.py         saving conversations as they happen; resuming them
   trace.py            recording raw API traffic, and reading it back
+  window.py           keeping long conversations inside the context window
   shell.py            the shell tool, and splitting commands for permission rules
   fs.py               sandbox, ignore-aware file listing, glob matching
   __main__.py         `golem "prompt"` CLI
+evals/                comparisons that need more than a unit test (context_strategies.py)
 ```
 
 ## Running
@@ -122,6 +124,32 @@ response body exactly as received, which is a ready-made test fixture.
 
 Traces are large, as every request carries the whole conversation so far, and they
 hold everything the model saw. They're off by default for both reasons.
+
+### Context window
+
+The footer shows how full the context window is (`context 45k of 1M (5%)`), measured
+from the last response's usage; `/context` breaks it down. Window sizes are in
+`src/golem/models.toml`; add models in `~/.config/golem/models.toml`, or set `context.window`.
+
+When a conversation passes `context.trigger` (150,000 tokens by default), golem acts,
+according to `context.strategy`:
+
+- `summarise` (the default, via `auto`): at the start of the next turn, a cheap model
+  (`context.summary_model`, Haiku 5.5 on Anthropic) summarises the whole history, and the
+  conversation carries on from the summary alone. If a single turn grows past halfway to
+  the window, old tool results are cleared to keep it inside.
+- `clear`: old tool results are replaced with a note saying how big they were, keeping the
+  calls (and the last `context.keep_tool_results` results), in one batch at a time.
+- `server` (Anthropic): the API clears old tool results itself, and compacts the history at
+  the start of a turn if that isn't enough.
+- `off`: nothing; the conversation fails when it no longer fits.
+
+On current Anthropic models a thinking block is tied to the exact history before it, so
+editing history client-side costs the thinking after the edit. golem never edits the middle
+of a history and keeps the rest: clearing drops the thinking from the first cleared result
+on, and summarising replaces the whole history. Every edit also restarts the prompt cache,
+which is why edits are batched. `evals/context_strategies.py` compares the strategies:
+offline against a simulated model, or with `--live` against the real API.
 
 ### Cost
 

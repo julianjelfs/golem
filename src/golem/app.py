@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import httpx
@@ -19,6 +20,7 @@ from golem.providers.base import Provider
 from golem.sessions import SessionInfo, SessionStore, new_id, repair_loaded, sessions_dir
 from golem.tools import ToolRegistry
 from golem.trace import Tracer, TracingTransport, traces_dir
+from golem.window import ContextManager, ContextWindows, user_models_path
 
 
 
@@ -59,6 +61,22 @@ def build_meter() -> Meter:
     return Meter(PriceTable.load(user_pricing_path()))
 
 
+SUMMARY_MODELS = {"anthropic": "claude-haiku-5-5"}  # cheap, and the same 1M window
+
+
+def build_context_manager(config: Config) -> ContextManager:
+    provider = config["provider"]
+    return ContextManager(
+        provider=provider,
+        windows=ContextWindows.load(user_models_path(os.environ)),
+        strategy=config["context.strategy"],
+        trigger=config["context.trigger"],
+        keep=config["context.keep_tool_results"],
+        window_override=config["context.window"],
+        summary_model=config["context.summary_model"] or SUMMARY_MODELS.get(provider),
+    )
+
+
 def build_agent(
     config: Config,
     root: Path,
@@ -80,6 +98,7 @@ def build_agent(
         max_turns=config["max_turns"],
         max_tokens=config["max_tokens"],
         permissions=build_policy(config, yolo),
+        context=build_context_manager(config),
     )
 
 

@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 from contextlib import contextmanager
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from rich.console import Console, RenderableType
 from rich.live import Live
@@ -33,6 +33,7 @@ from golem.messages import (
 )
 from golem.pricing import Meter, format_dollars
 from golem.redact import redact
+from golem.window import ContextEvent, format_tokens
 
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
@@ -82,9 +83,11 @@ class TurnRenderer:
         chrome: Console | None = None,
         markdown: bool | None = None,
         meter: Meter | None = None,
+        gauge: Callable[[], str | None] | None = None,
     ):
         self.console = console
         self.meter = meter
+        self.gauge = gauge  # how full the context window is, for the footer
         self._cost_at_start = meter.cost if meter else None
         self.chrome = chrome or console  # tool calls, notices, footer
         self.markdown = console.is_terminal if markdown is None else markdown
@@ -193,6 +196,10 @@ class TurnRenderer:
                 self.status = "Waiting to retry"
             case MessageStop():
                 self._flush_text()
+            case ContextEvent(kind=kind, detail=detail, before=before, after=after):
+                self._flush_text()
+                sizes = f" ({format_tokens(before)} → {format_tokens(after)} tokens)" if before and after else ""
+                self._line(Text(f"[context: {detail}{sizes}]", style="yellow" if kind == "failed" else "dim cyan"))
             case RunDone(result=result):
                 self._flush_text()
                 self.status = None
@@ -202,6 +209,8 @@ class TurnRenderer:
                     parts.append(f"{u.cache_read_tokens:,} cached")
                 if self.meter is not None:
                     parts.append(self._cost_summary())
+                if self.gauge and (gauge := self.gauge()):
+                    parts.append(gauge)
                 if result.stop_reason not in (StopReason.END_TURN,):
                     parts.append(f"stopped: {getattr(result.stop_reason, 'value', result.stop_reason)}")
                 self._line(Text(" · ".join(parts), style="dim"))

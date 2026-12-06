@@ -81,6 +81,7 @@ class StopReason(str, Enum):
     TOOL_USE = "tool_use"
     MAX_TOKENS = "max_tokens"
     REFUSAL = "refusal"
+    COMPACTION = "compaction"  # a compaction request returned its summary instead of a reply
     OTHER = "other"
 
 
@@ -114,6 +115,19 @@ class ToolSpec:
     input_schema: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class ServerClearing:
+    """Ask the provider to clear old tool results itself, before the model reads the prompt.
+
+    The history we send is unchanged, which matters on models that tie thinking
+    to the exact history it was produced from. Anthropic only, for now.
+    """
+
+    trigger: int  # prompt size, in tokens, at which clearing starts
+    keep: int  # most recent tool calls whose results are kept
+    clear_at_least: int  # tokens; less than this isn't worth a cache reset, so nothing is cleared
+
+
 @dataclass
 class Request:
     model: str
@@ -121,6 +135,11 @@ class Request:
     system: str | None = None
     tools: list[ToolSpec] = field(default_factory=list)
     max_tokens: int = 16000
+    server_clearing: ServerClearing | None = None
+    # Ask for a summary of `messages` in place of a reply (Anthropic's on-demand
+    # compaction), using these instructions. The reply is one Opaque block that
+    # must go first in every later request, in place of what it summarises.
+    compact: str | None = None
 
 
 @dataclass

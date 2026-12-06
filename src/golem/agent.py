@@ -34,6 +34,7 @@ from golem.permissions import (
 )
 from golem.providers.base import Provider, StreamIncomplete
 from golem.tools import ToolRegistry
+from golem.window import ContextEvent, ContextManager
 
 
 @dataclass
@@ -72,7 +73,7 @@ class RunDone:
     result: RunResult
 
 
-AgentEvent = StreamEvent | ToolStarted | ToolFinished | ToolDenied | RunDone
+AgentEvent = StreamEvent | ToolStarted | ToolFinished | ToolDenied | RunDone | ContextEvent
 
 
 @dataclass
@@ -87,6 +88,8 @@ class Agent:
     # Called for tool calls that need the user's say-so. None means nobody is
     # there to ask (piped, scripted), so those calls are refused.
     approver: ApproverFn | None = None
+    # Keeps the conversation inside the context window. None: nothing does.
+    context: ContextManager | None = None
 
     async def run(self, prompt: str | list[Message] | Conversation) -> RunResult:
         async for event in self.stream(prompt):
@@ -108,14 +111,23 @@ class Agent:
             conversation = Conversation(list(prompt))
         messages = conversation.messages
         usage = Usage()
+        if self.context:
+            for event in await self.context.at_turn_start(
+                conversation, self.provider, self.model, self.system, self.tools.specs
+            ):
+                yield event
 
         for turn in range(1, self.max_turns + 1):
+            if self.context:
+                for event in self.context.before_call(conversation, self.model, self.system, self.tools.specs):
+                    yield event
             request = Request(
                 model=self.model,
                 messages=list(messages),  # snapshot: we keep appending to ours
                 system=self.system,
                 tools=self.tools.specs,
                 max_tokens=self.max_tokens,
+                server_clearing=self.context.server_clearing(self.model) if self.context else None,
             )
             response = None
             # aclosing: if our consumer abandons us mid-stream, close the provider's
@@ -130,6 +142,9 @@ class Agent:
 
             usage += response.usage
             conversation.append(response.message)
+            if self.context:
+                for event in self.context.observe(messages, response):
+                    yield event
 
             calls = response.message.tool_calls
             # Check the stop reason before running anything: a call cut off by

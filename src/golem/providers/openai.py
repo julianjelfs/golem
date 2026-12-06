@@ -221,6 +221,8 @@ class OpenAIProvider:
         self._client = client or httpx.AsyncClient(timeout=timeout)
 
     async def stream(self, request: Request) -> AsyncIterator[StreamEvent]:
+        if request.compact is not None or request.server_clearing:
+            raise ValueError("Chat Completions has no server-side context management; manage context client-side")
         body = request_to_wire(request) | {
             "stream": True,
             "stream_options": {"include_usage": True},

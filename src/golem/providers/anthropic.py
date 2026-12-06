@@ -43,7 +43,11 @@ _STOP_REASONS = {
     "tool_use": StopReason.TOOL_USE,
     "max_tokens": StopReason.MAX_TOKENS,
     "refusal": StopReason.REFUSAL,
+    "compaction": StopReason.COMPACTION,
 }
+
+CONTEXT_EDITING_BETA = "context-management-2025-06-27"
+COMPACTION_BETA = "compact-2026-09-04"
 
 
 def block_to_wire(block: Any) -> dict[str, Any] | None:
@@ -101,9 +105,33 @@ def request_to_wire(req: Request, eager_input_streaming: bool = False, cache: bo
             | ({"eager_input_streaming": True} if eager_input_streaming else {})
             for t in req.tools
         ]
+    if req.server_clearing and not req.compact:  # the API refuses both on one request
+        c = req.server_clearing
+        body["context_management"] = {"edits": [{
+            "type": "clear_tool_uses_20250919",
+            "trigger": {"type": "input_tokens", "value": c.trigger},
+            "keep": {"type": "tool_uses", "value": c.keep},
+            "clear_at_least": {"type": "input_tokens", "value": c.clear_at_least},
+        }]}
+    if req.compact is not None:
+        body["compaction"] = {"type": "summarize"} | ({"instructions": req.compact} if req.compact else {})
     if cache:
         _mark_last_block(body["messages"])
     return body
+
+
+def is_compaction(block: Any) -> bool:
+    return isinstance(block, Opaque) and block.provider == NAME and block.data.get("type") == "compaction"
+
+
+def betas(req: Request) -> list[str]:
+    """Beta features the request uses. A compaction block needs its beta on every request that carries it."""
+    out = []
+    if req.server_clearing and not req.compact:
+        out.append(CONTEXT_EDITING_BETA)
+    if req.compact is not None or any(is_compaction(b) for m in req.messages for b in m.content):
+        out.append(COMPACTION_BETA)
+    return out
 
 
 def _mark_last_block(messages: list[dict[str, Any]]) -> None:
@@ -129,6 +157,10 @@ def block_from_wire(data: dict[str, Any]) -> Text | ToolCall | Opaque:
 
 
 def usage_from_wire(u: dict[str, Any]) -> Usage:
+    # When the API made more than one model call for a request (compaction), the
+    # top-level counts don't cover them all; the iterations do.
+    if u.get("iterations"):
+        return sum((usage_from_wire({k: v for k, v in i.items() if k != "iterations"}) for i in u["iterations"]), Usage())
     return Usage(
         input_tokens=u.get("input_tokens") or 0,
         output_tokens=u.get("output_tokens") or 0,
@@ -260,6 +292,8 @@ class AnthropicProvider:
             "anthropic-version": API_VERSION,
             "content-type": "application/json",
         }
+        if beta := betas(request):
+            headers["anthropic-beta"] = ",".join(beta)
         async with self._client.stream(
             "POST", f"{self._base_url}/v1/messages", json=body, headers=headers
         ) as resp:
