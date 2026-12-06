@@ -8,6 +8,7 @@ from pathlib import Path
 import httpx
 
 from golem.agent import Agent
+from golem.budget import BudgetGuard, limits_from
 from golem.builtin_tools import register_builtins
 from golem.config import Config
 from golem.context import SystemPrompt, build_system_prompt
@@ -77,6 +78,16 @@ def build_context_manager(config: Config) -> ContextManager:
     )
 
 
+def build_budget(config: Config, meter: Meter, run: str | None = None, session: str | None = None) -> BudgetGuard:
+    """Limits from config, with --budget / --session-budget amounts (dollars or tokens) on top."""
+    return BudgetGuard(
+        meter,
+        run=limits_from(config["budget.run_dollars"], config["budget.run_tokens"], run),
+        session=limits_from(config["budget.session_dollars"], config["budget.session_tokens"], session),
+        task_budget=config["provider"] == "anthropic" and config["providers.anthropic.task_budget"],
+    )
+
+
 def build_agent(
     config: Config,
     root: Path,
@@ -84,6 +95,7 @@ def build_agent(
     prompt: SystemPrompt | None = None,
     meter: Meter | None = None,
     tracer: Tracer | None = None,
+    budget: BudgetGuard | None = None,
 ) -> Agent:
     tools = ToolRegistry(
         timeout=config["tools.timeout"],
@@ -99,6 +111,7 @@ def build_agent(
         max_tokens=config["max_tokens"],
         permissions=build_policy(config, yolo),
         context=build_context_manager(config),
+        budget=budget,
     )
 
 

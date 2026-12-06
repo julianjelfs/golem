@@ -33,6 +33,7 @@ from golem.messages import (
 )
 from golem.pricing import Meter, format_dollars
 from golem.redact import redact
+from golem.budget import BudgetEvent
 from golem.window import ContextEvent, format_tokens
 
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -196,6 +197,11 @@ class TurnRenderer:
                 self.status = "Waiting to retry"
             case MessageStop():
                 self._flush_text()
+            case BudgetEvent(level=level, message=message):
+                self._flush_text()
+                if level == "warn":
+                    message += " The model has been told to wrap up."
+                self._line(Text(f"[budget: {message}]", style="bold yellow" if level == "stop" else "yellow"))
             case ContextEvent(kind=kind, detail=detail, before=before, after=after):
                 self._flush_text()
                 sizes = f" ({format_tokens(before)} → {format_tokens(after)} tokens)" if before and after else ""

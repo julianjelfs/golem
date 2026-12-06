@@ -30,13 +30,14 @@ src/golem/
   editing.py          exact-string edits, diffs, line-ending handling
   context.py          system prompt: prompts/system.md + GOLEM.md files + environment
   pricing.py          prices (pricing.toml) -> dollars, metered per call
+  budget.py           spending limits per prompt and per session
   sessions.py         saving conversations as they happen; resuming them
   trace.py            recording raw API traffic, and reading it back
   window.py           keeping long conversations inside the context window
   shell.py            the shell tool, and splitting commands for permission rules
   fs.py               sandbox, ignore-aware file listing, glob matching
   __main__.py         `golem "prompt"` CLI
-evals/                comparisons that need more than a unit test (context_strategies.py)
+evals/                comparisons that need more than a unit test (context_strategies.py, budgets.py)
 ```
 
 ## Running
@@ -55,7 +56,7 @@ uv run golem config                      # effective settings and where each cam
 Enter sends; Esc then Enter adds a newline. Ctrl-C cancels the running turn (the
 conversation carries on, and the model is told it was interrupted); Ctrl-D exits.
 `/help` lists commands: `/clear`, `/model`, `/tools` (full output of the last
-turn's tool calls), `/usage`.
+turn's tool calls), `/usage`, `/budget`.
 
 ## Configuration
 
@@ -160,6 +161,39 @@ providers' pricing pages (with the date). Add or override models in
 counted and its cost shown as unknown, with a warning, rather than guessed. Calls that
 fail or are cancelled part-way are counted from whatever usage the provider had
 reported by then, and every retry attempt counts separately.
+
+### Budgets
+
+Limits on what one prompt (a run) or the whole session may spend, in dollars, tokens or
+both:
+
+```sh
+golem --budget '$2' "fix the tests"          # this prompt: at most $2
+golem --budget 200k --session-budget '$10'   # 200k tokens a prompt, $10 a session
+```
+
+or `budget.run_dollars`, `budget.run_tokens`, `budget.session_dollars`,
+`budget.session_tokens` in config, or `/budget run $2` (`/budget session 1M`,
+`/budget run off`) in the REPL. Tokens count what the model reads for the first time
+(input and cache writes) and what it writes; cache reads are left out, since they're the
+same history read again on every call. Dollars count everything, from the same meter as
+`/cost`, so summaries, retries and cancelled calls are included.
+
+Checks happen between model calls, never during one. At 80% a note is appended to the
+message about to be sent, telling the model to finish its step and report where things
+stand. At 100% golem stops before the next call and says why: the last call can take
+spending a little past the limit, but every tool call already has its result, so the
+history is valid and another prompt ("carry on") continues it with a fresh run budget.
+A one-shot run stopped this way exits with status 3. A dollar limit can't be enforced on
+a model with no price; golem says so once, rather than pretend.
+
+Anthropic's task budgets (beta) are the model-side version: the API tells the model how
+many tokens it has left, so it can pace itself. They're advisory, not a cap; they count
+tokens differently (output plus tool results seen, not re-sent history), with a 20k
+minimum. Set `providers.anthropic.task_budget = true` to send the run's token budget as
+one as well; golem's own check still does the stopping. `evals/budgets.py` runs a task
+that can't finish against a budget: offline to test the mechanics, `--live` to compare
+the model with and without a task budget.
 
 ### Prompt caching
 

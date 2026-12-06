@@ -48,6 +48,7 @@ _STOP_REASONS = {
 
 CONTEXT_EDITING_BETA = "context-management-2025-06-27"
 COMPACTION_BETA = "compact-2026-09-04"
+TASK_BUDGET_BETA = "task-budgets-2026-03-13"
 
 
 def block_to_wire(block: Any) -> dict[str, Any] | None:
@@ -113,6 +114,8 @@ def request_to_wire(req: Request, eager_input_streaming: bool = False, cache: bo
             "keep": {"type": "tool_uses", "value": c.keep},
             "clear_at_least": {"type": "input_tokens", "value": c.clear_at_least},
         }]}
+    if req.task_budget and req.compact is None:
+        body["output_config"] = {"task_budget": {"type": "tokens", "total": req.task_budget}}
     if req.compact is not None:
         body["compaction"] = {"type": "summarize"} | ({"instructions": req.compact} if req.compact else {})
     if cache:
@@ -131,6 +134,8 @@ def betas(req: Request) -> list[str]:
         out.append(CONTEXT_EDITING_BETA)
     if req.compact is not None or any(is_compaction(b) for m in req.messages for b in m.content):
         out.append(COMPACTION_BETA)
+    if req.task_budget and req.compact is None:
+        out.append(TASK_BUDGET_BETA)
     return out
 
 

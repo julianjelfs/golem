@@ -58,10 +58,17 @@ SCHEMA: dict[str, Setting] = {
     "context.summary_model": Setting(
         str, None, "Model that writes summaries (summarise strategy); default claude-haiku-5-5 on Anthropic, else the main model"
     ),
+    "budget.run_dollars": Setting(float, None, "Most one prompt may spend, in dollars (--budget)"),
+    "budget.run_tokens": Setting(int, None, "Most one prompt may spend, in tokens read for the first time or written"),
+    "budget.session_dollars": Setting(float, None, "Most a session may spend, in dollars (--session-budget)"),
+    "budget.session_tokens": Setting(int, None, "Most a session may spend, in tokens"),
     "trace": Setting(bool, False, "Record every API request and response (golem trace show)"),
     "sessions.save": Setting(bool, True, "Save conversations so they can be resumed (golem --resume)"),
     "providers.anthropic.prompt_caching": Setting(
         bool, True, "Mark cache breakpoints so repeated prompt prefixes are billed as cache reads"
+    ),
+    "providers.anthropic.task_budget": Setting(
+        bool, False, "Also tell the model its token budget for each prompt, so it paces itself (task budgets beta)"
     ),
     "providers.anthropic.base_url": Setting(
         str, "https://api.anthropic.com", "Anthropic API base URL", project=False
