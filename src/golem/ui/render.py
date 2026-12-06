@@ -27,6 +27,7 @@ from golem.messages import (
     StopReason,
     StreamReset,
     TextDelta,
+    ThinkingDelta,
     ToolCall,
     ToolCallStart,
     ToolResult,
@@ -100,6 +101,7 @@ class TurnRenderer:
         self._previewed: set[str] = set()  # calls whose diff was shown in the permission prompt
         self._printed_blocks = False
         self._raw_at_line_start = True
+        self._thinking = ""  # summarised reasoning, printed dimmed once the thinking block ends
 
     # --- lifecycle ---
 
@@ -149,6 +151,7 @@ class TurnRenderer:
         self.close()
 
     def close(self) -> None:
+        self._flush_thinking()
         self._flush_text()
         self.status = None
         if self._live:
@@ -168,7 +171,13 @@ class TurnRenderer:
     # --- events ---
 
     def handle(self, event: object) -> None:
+        if self._thinking and not isinstance(event, ThinkingDelta):
+            self._flush_thinking()
         match event:
+            case ThinkingDelta(text=text):
+                self._flush_text()
+                self._thinking += text
+                self.status = "Thinking"
             case TextDelta(text=text):
                 self.status = None
                 self._add_text(text)
@@ -269,6 +278,11 @@ class TurnRenderer:
         if not self.markdown and not self._raw_at_line_start:
             self.console.file.write("\n")
             self._raw_at_line_start = True
+
+    def _flush_thinking(self) -> None:
+        if self._thinking.strip():
+            self._line(Text(self._thinking.strip(), style="dim italic"))
+        self._thinking = ""
 
     def _print_block(self, text: str) -> None:
         if self._printed_blocks:

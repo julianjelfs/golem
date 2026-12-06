@@ -37,7 +37,7 @@ src/golem/
   shell.py            the shell tool, and splitting commands for permission rules
   fs.py               sandbox, ignore-aware file listing, glob matching
   __main__.py         `golem "prompt"` CLI
-evals/                comparisons that need more than a unit test (context_strategies.py, budgets.py)
+evals/                comparisons that need more than a unit test (context_strategies.py, budgets.py, effort.py)
 ```
 
 ## Running
@@ -56,7 +56,7 @@ uv run golem config                      # effective settings and where each cam
 Enter sends; Esc then Enter adds a newline. Ctrl-C cancels the running turn (the
 conversation carries on, and the model is told it was interrupted); Ctrl-D exits.
 `/help` lists commands: `/clear`, `/model`, `/tools` (full output of the last
-turn's tool calls), `/usage`, `/budget`.
+turn's tool calls), `/usage`, `/budget`, `/effort`.
 
 ## Configuration
 
@@ -194,6 +194,37 @@ minimum. Set `providers.anthropic.task_budget = true` to send the run's token bu
 one as well; golem's own check still does the stopping. `evals/budgets.py` runs a task
 that can't finish against a budget: offline to test the mechanics, `--live` to compare
 the model with and without a task budget.
+
+### Effort and thinking
+
+Effort is how hard the model thinks and works: `low`, `medium`, `high`, `xhigh`
+or `max`. Set it with `effort` in config, `--effort`, or `/effort high` in the
+REPL. Unset, each model uses its own default, which varies by model (`medium`
+on Opus 5.5, `high` on most others). Lower effort means fewer tokens, mostly
+thinking tokens, which are billed as output even when you can't see them. It
+also means fewer tool calls and shorter answers. Higher effort pays off on hard
+problems and is wasted on easy ones.
+
+On Anthropic, golem asks for adaptive thinking: the model decides how much to
+think, steered by effort. Current models reject the older fixed
+`budget_tokens`, and some earlier ones (Opus 4.7, 4.8) don't think at all
+unless asked. Claude Haiku 4.5 has neither, so it gets neither.
+`show_thinking = true` asks for summaries of the reasoning, shown dimmed above
+the reply. Either way the model thinks the same amount and you pay the same.
+
+Changing effort part-way through a conversation is where it gets interesting.
+Changing the request's setting restarts the prompt cache, so the next request
+pays full price for the whole history. golem instead records each change in
+the history, at the start of the message it applies from. Models that support
+it (Opus 5 and 5.5, Sonnet 5.5, Haiku 5.5, Fable and Mythos 5.1 and later)
+receive it as a per-message effort change, which only adds to the end, so the
+cache and preserved thinking both survive. Other Anthropic models, and OpenAI
+(`reasoning_effort` on Chat Completions), get the latest level on the request.
+`/effort` warns you when that will cost a cache restart. Recording it in the
+history also means a resumed session carries on at the level it was left at.
+
+`evals/effort.py` runs the same task at each level against the real API and
+reports output tokens, cost and time.
 
 ### Stuck loops and stop reasons
 

@@ -17,6 +17,7 @@ from typing import AsyncIterator
 from golem.budget import BudgetEvent, BudgetGuard, note_for_model
 from golem.conversation import CANCELLED_TOOL, Conversation
 from golem.messages import (
+    Effort,
     Message,
     MessageStop,
     Refusal,
@@ -28,6 +29,7 @@ from golem.messages import (
     ToolCall,
     ToolResult,
     Usage,
+    current_effort,
 )
 from golem.permissions import (
     NO_ONE_TO_ASK,
@@ -169,6 +171,11 @@ class Agent:
     max_repeats: int = 3
     # Server-side tool loops paused in a row before giving up.
     max_pauses: int = 5
+    # How hard the model thinks and works: one of EFFORT_LEVELS, or None for the
+    # model's default. A change applies from the next prompt.
+    effort: str | None = None
+    # Ask for readable reasoning, where the provider gives it.
+    show_thinking: bool = False
 
     async def run(self, prompt: str | list[Message] | Conversation) -> RunResult:
         async for event in self.stream(prompt):
@@ -218,6 +225,8 @@ class Agent:
                     conversation, self.provider, self.model, self.system, self.tools.specs
                 ):
                     yield event
+            if turn == 1 and not continuing:
+                self._set_effort(conversation)
             if self.context:
                 for event in self.context.before_call(conversation, self.model, self.system, self.tools.specs):
                     yield event
@@ -229,6 +238,7 @@ class Agent:
                 max_tokens=self.max_tokens,
                 server_clearing=self.context.server_clearing(self.model) if self.context else None,
                 task_budget=self.budget.task_budget_tokens() if self.budget else None,
+                show_thinking=self.show_thinking,
             )
             response = None
             # aclosing: if our consumer abandons us mid-stream, close the provider's
@@ -339,6 +349,19 @@ class Agent:
                     return
 
         yield done(self.max_turns, "max_turns")
+
+    def _set_effort(self, conversation: Conversation) -> None:
+        """Mark a change of effort at the start of the prompt about to be sent.
+
+        Recorded in the history, not on the request, so the prompt cache survives
+        it where the provider allows (see golem.messages.Effort), and a resumed
+        session carries on at the level it was left at.
+        """
+        last = conversation.messages[-1] if conversation.messages else None
+        if not self.effort or last is None or last.role != "user":
+            return
+        if current_effort(conversation.messages) != self.effort:
+            conversation.replace_last(Message("user", [Effort(self.effort), *last.content]))
 
     @staticmethod
     def _tell_the_model(conversation: Conversation, warnings: list[BudgetEvent]) -> None:

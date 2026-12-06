@@ -110,6 +110,8 @@ def build_agent(
         system=(prompt or build_system_prompt(root)).render(),
         max_turns=config["max_turns"],
         max_repeats=config["max_repeats"],
+        effort=config["effort"],
+        show_thinking=config["show_thinking"],
         max_tokens=config["max_tokens"],
         permissions=build_policy(config, yolo),
         context=build_context_manager(config),

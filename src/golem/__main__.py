@@ -74,7 +74,7 @@ async def _one_shot(agent, conversation, prompt: str, can_ask: bool, meter=None)
 def _run(args: argparse.Namespace) -> None:
     config = load_config(
         Path.cwd(),
-        flags={"provider": args.provider, "model": args.model, "max_tokens": args.max_tokens},
+        flags={"provider": args.provider, "model": args.model, "max_tokens": args.max_tokens, "effort": args.effort},
     )
     store = session_store()
     resumed = None
@@ -221,6 +221,8 @@ def _prompt_command(argv: list[str]) -> None:
     parser.add_argument("--provider", choices=["anthropic", "openai"])
     parser.add_argument("--model")
     parser.add_argument("--max-tokens", type=int)
+    parser.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"),
+                        help="how hard the model thinks and works (default: the model's own)")
     parser.add_argument(
         "--resume", nargs="?", const="latest", metavar="ID",
         help="continue a saved session: the latest in this directory, or the id given "

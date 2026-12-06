@@ -19,6 +19,7 @@ from golem.messages import (
     BlockStop,
     Message,
     Refusal,
+    current_effort,
     MessageStop,
     Request,
     Response,
@@ -86,6 +87,10 @@ def request_to_wire(req: Request) -> dict[str, Any]:
         "max_completion_tokens": req.max_tokens,
         "messages": messages_to_wire(req),
     }
+    if level := current_effort(req.messages):
+        # Request-level only on Chat Completions, so a change restarts the prompt cache.
+        # Which levels a model takes varies; the API says if one doesn't.
+        body["reasoning_effort"] = level
     if req.tools:
         body["tools"] = [
             {
