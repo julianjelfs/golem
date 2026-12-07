@@ -21,7 +21,7 @@ src/golem/
   tools.py            registry: type hints -> JSON Schema, validation, timeouts, truncation
   agent.py            the loop, as a stream of events any UI can consume
   config.py           layered settings with provenance
-  credentials.py      API keys: environment, then OS keyring
+  credentials.py      API keys: environment, then a .env file, then OS keyring
   redact.py           secret redaction for logs and errors
   app.py              builds an agent from config
   conversation.py     history that survives cancelled turns
@@ -55,7 +55,7 @@ evals/                comparisons that need more than a unit test (context_strat
 ```sh
 uv sync                                  # add --extra keyring for OS keyring support
 uv run pytest
-export ANTHROPIC_API_KEY=...             # or OPENAI_API_KEY, or `golem auth set anthropic`
+export ANTHROPIC_API_KEY=...             # or OPENAI_API_KEY; or put it in .env, or `golem auth set anthropic`
 uv run golem                             # interactive session
 uv run golem "What's in this directory?" # one-shot; or pipe the prompt in
 uv run golem config                      # effective settings and where each came from
