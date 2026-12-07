@@ -162,9 +162,9 @@ def test_missing_key_explains_where_it_looked(monkeypatch, tmp_path):
         require_api_key("openai", {}, tmp_path)
 
 
-def test_found_keys_are_registered_for_redaction(monkeypatch):
+def test_found_keys_are_registered_for_redaction(monkeypatch, tmp_path):
     monkeypatch.setattr(credentials, "keyring", None)
-    find_api_key("openai", {"OPENAI_API_KEY": "plain-looking-secret-value"})
+    find_api_key("openai", {"OPENAI_API_KEY": "plain-looking-secret-value"}, tmp_path)
     assert redact("key=plain-looking-secret-value") == f"key={REDACTED}"
 
 
