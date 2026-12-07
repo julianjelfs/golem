@@ -129,20 +129,37 @@ class FakeKeyring:
         del self.store[(service, user)]
 
 
-def test_env_wins_over_keyring(monkeypatch):
+def test_env_wins_over_keyring(monkeypatch, tmp_path):
     ring = FakeKeyring()
     ring.set_password("golem", "anthropic", "sk-ant-from-keyring-1234")
     monkeypatch.setattr(credentials, "keyring", ring)
-    found = find_api_key("anthropic", {"ANTHROPIC_API_KEY": "sk-ant-from-env-12345"})
+    found = find_api_key("anthropic", {"ANTHROPIC_API_KEY": "sk-ant-from-env-12345"}, tmp_path)
     assert found.value == "sk-ant-from-env-12345" and found.source == "env ANTHROPIC_API_KEY"
-    found = find_api_key("anthropic", {})
+    found = find_api_key("anthropic", {}, tmp_path)
     assert found.value == "sk-ant-from-keyring-1234" and found.source == "keyring"
 
 
-def test_missing_key_explains_where_it_looked(monkeypatch):
+def test_dotenv_sits_between_the_environment_and_the_keyring(monkeypatch, tmp_path):
+    ring = FakeKeyring()
+    ring.set_password("golem", "anthropic", "sk-ant-from-keyring-1234")
+    monkeypatch.setattr(credentials, "keyring", ring)
+    (tmp_path / ".env").write_text(
+        '# keys\nexport ANTHROPIC_API_KEY="sk-ant-from-dotenv-1234"  # mine\nOPENAI_API_KEY=\nGOLEM_MAX_TURNS=1\n'
+    )
+    nested = tmp_path / "a" / "b"
+    nested.mkdir(parents=True)
+    found = find_api_key("anthropic", {}, nested)  # found from a subdirectory, quotes and export stripped
+    assert found.value == "sk-ant-from-dotenv-1234" and found.source == str(tmp_path / ".env")
+    assert redact("key=sk-ant-from-dotenv-1234") == f"key={REDACTED}"
+    found = find_api_key("anthropic", {"ANTHROPIC_API_KEY": "sk-ant-from-env-12345"}, nested)
+    assert found.source == "env ANTHROPIC_API_KEY"
+    assert find_api_key("openai", {}, nested) is None  # an empty value is not a key
+
+
+def test_missing_key_explains_where_it_looked(monkeypatch, tmp_path):
     monkeypatch.setattr(credentials, "keyring", None)
     with pytest.raises(CredentialError, match="Set OPENAI_API_KEY"):
-        require_api_key("openai", {})
+        require_api_key("openai", {}, tmp_path)
 
 
 def test_found_keys_are_registered_for_redaction(monkeypatch):
