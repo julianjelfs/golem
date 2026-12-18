@@ -85,8 +85,8 @@ SCHEMA: dict[str, Setting] = {
     "subagents.max_parallel": Setting(int, 4, "Subagents running at once; more wait for a slot"),
     "subagents.max_turns": Setting(int, 40, "Model calls one subagent may make"),
     "subagents.timeout": Setting(float, 900.0, "Seconds one subagent may run"),
-    "memory.enabled": Setting(bool, True, "Notes kept across sessions: the remember and recall tools, and the notes "
-                              "in the system prompt (see golem.memory)"),
+    "memory.enabled": Setting(bool, True, "Notes kept across sessions: the remember, revise, forget and recall tools, and the "
+                              "notes in the system prompt (see golem.memory)"),
     "router.cooldown": Setting(float, 300.0, "Seconds a model that failed or refused is passed over before trying it again"),
     "budget.run_dollars": Setting(float, None, "Most one prompt may spend, in dollars (--budget)"),
     "budget.run_tokens": Setting(int, None, "Most one prompt may spend, in tokens read for the first time or written"),

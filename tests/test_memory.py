@@ -1,9 +1,11 @@
 """Memory across sessions: golem.memory, and its place in the system prompt."""
 
 import io
+import re
 import stat
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 
@@ -93,6 +95,67 @@ def test_secrets_are_not_remembered(project, env):
     assert "sk-live" not in m.read("project")
 
 
+def test_revise_replaces_the_whole_note_and_dates_it_today(project, env):
+    m = memory(project, env)
+    m.append("project", "Tests run with `make test`.")
+    m.append("project", "The client is generated.")
+    later = memory(project, env, day=date(2026, 12, 6))
+    # Copied from the prompt with its bullet and date, or without: either finds it.
+    later.revise("- Tests run with `make test`. (2026-12-01)", "Tests run with `uv run pytest`.")
+    assert m.read("project") == (f"# Notes on {project.resolve()}\n\n"
+                                 "- The client is generated. (2026-12-01)\n"
+                                 "- Tests run with `uv run pytest`. (2026-12-06)\n")
+    assert stat.S_IMODE(m.project_path.stat().st_mode) == 0o600
+    # Revised into a note that's already there: one of it, not two.
+    later.revise("Tests run with `uv run pytest`.", "The client is generated.")
+    assert m.read("project").count("- ") == 1
+
+
+def test_forget_removes_only_that_note_from_only_that_scope(project, env):
+    m = memory(project, env)
+    for scope in ("user", "project"):
+        m.append(scope, "Likes tabs.")
+        m.append(scope, "Likes tabs. Except in Python.")
+    m.forget("Likes tabs.", scope="user")
+    assert "- Likes tabs. (" not in m.read("user") and "Except in Python" in m.read("user")
+    assert m.read("project").count("Likes tabs.") == 2
+
+
+@pytest.mark.parametrize("note", ["Likes", "", "Never saved."])
+def test_a_note_that_does_not_match_whole_changes_nothing(project, env, note):
+    m = memory(project, env)
+    m.append("project", "Likes tabs.")
+    before = m.read("project")
+    with pytest.raises(ValueError, match="no such note"):
+        m.forget(note)
+    with pytest.raises(ValueError, match="no such note"):
+        m.revise(note, "Likes spaces.")
+    with pytest.raises(ValueError, match="empty"):
+        m.revise("Likes tabs.", " ")  # a bad replacement doesn't cost the old note
+    assert m.read("project") == before
+
+
+def test_forgetting_a_note_wrapped_by_hand_takes_all_of_it(project, env):
+    m = memory(project, env)
+    m.ensure("project").write_text("# Notes on proj\n\nMy own words.\n\n- A long note\n  over two lines.\n- Another.\n")
+    m.forget("A long note over two lines.")
+    assert m.read("project") == "# Notes on proj\n\nMy own words.\n\n- Another.\n"
+
+
+def test_changes_made_at_once_all_land(project, env):
+    """A turn's tool calls run in parallel, and revise and forget rewrite the file."""
+    m = memory(project, env)
+    for i in range(20):
+        m.append("project", f"old {i}.")
+    with ThreadPoolExecutor(10) as pool:
+        jobs = [pool.submit(m.forget, f"old {i}.") for i in range(20)]
+        jobs += [pool.submit(m.remember, f"new {i}.") for i in range(20)]
+        for job in jobs:
+            job.result()
+    text = m.read("project")
+    assert "- old " not in text and text.count("- new ") == 20
+
+
 def test_unknown_scope_is_refused(project, env):
     with pytest.raises(ValueError, match="scope"):
         memory(project, env).append("team", "x")
@@ -147,6 +210,20 @@ def test_too_many_notes_keeps_the_newest_whole(project, env):
 # --- the tools ---------------------------------------------------------------------------------------
 
 
+def test_revise_and_forget_ask_even_when_remember_is_allowed_and_show_what_goes(project, env):
+    m = memory(project, env)
+    m.append("project", "Likes tabs.")
+    tools = ToolRegistry()
+    m.register(tools)
+    revise, forget = tools.get("revise"), tools.get("forget")
+    policy = PermissionPolicy.from_strings(allow=["remember"])
+    assert policy.check(revise, {"old": "Likes tabs.", "new": "x"}).decision is Decision.ASK
+    assert policy.check(forget, {"note": "Likes tabs."}).decision is Decision.ASK
+    assert forget.preview({"note": "Likes tabs."}).endswith(":\n- Likes tabs. (2026-12-01)")
+    assert revise.preview({"old": "Likes tabs.", "new": "Likes spaces."}).endswith(
+        ":\n- Likes tabs. (2026-12-01)\n+ Likes spaces.")
+
+
 def test_remember_asks_by_default_and_recall_does_not(project, env):
     tools = ToolRegistry()
     memory(project, env).register(tools)
@@ -166,6 +243,24 @@ async def test_recall_shows_the_file_as_it_is_now(project, env):
     assert m.recall() == "No project notes yet."
     m.append("project", "saved mid-session")
     assert "saved mid-session" in m.recall()
+
+
+async def test_recall_can_reach_every_note_however_long_the_file(project, env):
+    """The prompt drops the oldest notes and says recall has them; tool output is capped too."""
+    m = memory(project, env)
+    tools = ToolRegistry(max_output_chars=1000)
+    m.register(tools)
+    m.ensure("project").write_text("".join(f"- note {i:03d} (2026-12-01)\n" for i in range(100)) + "- " + "x" * 2500)
+    seen, args = "", {}
+    for _ in range(20):
+        result = await tools.execute(ToolCall("c", "recall", args))
+        assert not result.is_error and "[truncated" not in result.content
+        part, more, rest = result.content.partition("[")
+        seen += part
+        if not more:
+            break
+        args = {"offset": int(re.search(r"offset=(\d+)", rest)[1])}
+    assert seen == m.read("project")
 
 
 async def test_done_when_something_said_last_week_shapes_today(project, env):
