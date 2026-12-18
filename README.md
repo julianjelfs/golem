@@ -36,7 +36,7 @@ src/golem/
   budget.py           spending limits per prompt and per session
   ratelimit.py        staying inside the providers' rate limits, before they refuse
   subagents.py        the task tool: research handed to a fresh agent, which returns only its report
-  memory.py           notes kept across sessions: the remember and recall tools, /memory
+  memory.py           notes kept across sessions: the remember, revise, forget and recall tools, /memory
   router.py           roles (main, fast, summarise) and falling back from one model to the next
   sessions.py         saving conversations as they happen; resuming them
   trace.py            recording raw API traffic, and reading it back
@@ -321,7 +321,12 @@ files:
 
 - **The model decides what to keep.** `remember` saves one short, dated note,
   such as a preference you stated, a correction you made, or how the tests
-  actually run here. `recall` reads a file back.
+  actually run here. `recall` reads a file back,
+  in parts if it's long.
+- **It can correct itself.** `revise` replaces a note that turned out wrong or
+  out of date, and `forget` deletes one. Both need the note's whole text, so a
+  stray fragment can't remove the wrong one. Both ask first and show you the
+  note that would go. `allow = ["remember"]` doesn't cover them.
 - **Remembering asks first**, like any tool that changes something. A note is
   in every later system prompt, so this is your chance to stop a bad one,
   including one a web page or file talked the model into. To stop the asking,
@@ -332,7 +337,8 @@ files:
   where they conflict. The prompt is fixed for the session (prompt caching),
   so a note saved today shapes tomorrow's session; today's already has it in
   the conversation. Past 20,000 characters a file, the oldest notes are left out
-  of the prompt and the model is told to suggest pruning.
+  of the prompt. As a file nears that, the model is told to forget notes that no
+  longer hold, or suggest you prune it.
 - **The files stay out of the project.** A repository can't plant notes in your
   memory, and your notes don't end up committed. Anything the team should know
   belongs in `GOLEM.md`.
